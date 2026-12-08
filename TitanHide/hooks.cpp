@@ -837,21 +837,17 @@ static bool QueryDebugObjectContribution(DEBUG_OBJECT_CONTRIBUTION* Contribution
     if(DebugPort == nullptr)
         return false;
 
-    ULONG BufferSize = 0;
-    NTSTATUS Status = Undocumented::ZwQuerySystemInformation(
-                          SystemExtendedHandleInformation,
-                          nullptr,
-                          0,
-                          &BufferSize);
-    if(Status != STATUS_INFO_LENGTH_MISMATCH || BufferSize == 0)
-        return false;
-
+    // Start above the fixed header size so the first query either succeeds or
+    // returns the real required snapshot size rather than only the header size.
+    constexpr ULONG InitialBufferSize = 64 * 1024;
+    constexpr ULONG MinimumSlack = 64 * 1024;
     constexpr ULONG MaximumBufferSize = 64 * 1024 * 1024;
-    for(ULONG Attempt = 0; Attempt < 4; Attempt++)
+
+    ULONG BufferSize = InitialBufferSize;
+    for(ULONG Attempt = 0; Attempt < 6; Attempt++)
     {
-        if(BufferSize > MaximumBufferSize || BufferSize > MAXULONG - PAGE_SIZE)
+        if(BufferSize > MaximumBufferSize)
             return false;
-        BufferSize += PAGE_SIZE;
 
         SYSTEM_HANDLE_INFORMATION_EX_LOCAL* HandleInformation =
             (SYSTEM_HANDLE_INFORMATION_EX_LOCAL*)ExAllocatePoolWithTag(
@@ -862,15 +858,33 @@ static bool QueryDebugObjectContribution(DEBUG_OBJECT_CONTRIBUTION* Contribution
             return false;
 
         ULONG RequiredSize = 0;
-        Status = Undocumented::ZwQuerySystemInformation(
-                     SystemExtendedHandleInformation,
-                     HandleInformation,
-                     BufferSize,
-                     &RequiredSize);
+        NTSTATUS Status = Undocumented::ZwQuerySystemInformation(
+                              SystemExtendedHandleInformation,
+                              HandleInformation,
+                              BufferSize,
+                              &RequiredSize);
         if(Status == STATUS_INFO_LENGTH_MISMATCH)
         {
             ExFreePoolWithTag(HandleInformation, 'hDbT');
-            BufferSize = RequiredSize > BufferSize ? RequiredSize : BufferSize;
+            if(RequiredSize > BufferSize)
+            {
+                if(RequiredSize > MaximumBufferSize)
+                    return false;
+                const ULONG Slack = (RequiredSize / 8) > MinimumSlack
+                                    ? (RequiredSize / 8)
+                                    : MinimumSlack;
+                BufferSize = (MaximumBufferSize - RequiredSize < Slack)
+                             ? MaximumBufferSize
+                             : RequiredSize + Slack;
+            }
+            else
+            {
+                if(BufferSize >= MaximumBufferSize)
+                    return false;
+                BufferSize = (BufferSize > MaximumBufferSize / 2)
+                             ? MaximumBufferSize
+                             : BufferSize * 2;
+            }
             continue;
         }
         if(!NT_SUCCESS(Status))
@@ -939,38 +953,49 @@ static NTSTATUS NTAPI HookNtQueryObject(
         ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
         UNICODE_STRING DebugObject;
         RtlInitUnicodeString(&DebugObject, L"DebugObject");
-        if(ObjectInformationClass == ObjectTypeInformation && Hider::IsHidden(pid, HideDebugObject))
+        if(ObjectInformationClass == ObjectTypeInformation &&
+                Hider::IsHidden(pid, HideDebugObject) &&
+                PsGetProcessDebugPort(PsGetCurrentProcess()) != nullptr)
         {
             __try
             {
-                BACKUP_RETURNLENGTH();
-
                 OBJECT_TYPE_INFORMATION* type = (OBJECT_TYPE_INFORMATION*)ObjectInformation;
-                DEBUG_OBJECT_CONTRIBUTION Contribution;
-                if(QueryDebugObjectContribution(&Contribution) &&
-                        IsDebugObjectTypeInformation(type,
-                                                     ObjectInformationLength,
-                                                     ReturnLength,
-                                                     &DebugObject,
-                                                     &gDebugObjectTypeSignature))
+                // Identify DebugObject before enumerating system handles so
+                // unrelated handle queries stay O(1).
+                if(IsDebugObjectTypeInformation(type,
+                                                ObjectInformationLength,
+                                                ReturnLength,
+                                                &DebugObject,
+                                                &gDebugObjectTypeSignature))
                 {
-                    Log("[TITANHIDE] DebugObject by %d\r\n", pid);
-                    RemoveDebugObjectContribution(type, &Contribution);
+                    DEBUG_OBJECT_CONTRIBUTION Contribution;
+                    if(QueryDebugObjectContribution(&Contribution))
+                    {
+                        BACKUP_RETURNLENGTH();
+                        Log("[TITANHIDE] DebugObject by %d\r\n", pid);
+                        RemoveDebugObjectContribution(type, &Contribution);
+                        RESTORE_RETURNLENGTH();
+                    }
                 }
-
-                RESTORE_RETURNLENGTH();
             }
             __except(EXCEPTION_EXECUTE_HANDLER)
             {
                 ret = GetExceptionCode();
             }
         }
-        else if(ObjectInformationClass == ObjectTypesInformation && Hider::IsHidden(pid, HideDebugObject))
+        else if(ObjectInformationClass == ObjectTypesInformation &&
+                Hider::IsHidden(pid, HideDebugObject) &&
+                PsGetProcessDebugPort(PsGetCurrentProcess()) != nullptr)
         {
             //NCC Group Security Advisory
             __try
             {
-                BACKUP_RETURNLENGTH();
+                ULONG TempReturnLength = 0;
+                if(ARGUMENT_PRESENT(ReturnLength))
+                {
+                    ProbeForRead(ReturnLength, sizeof(ULONG), 1);
+                    TempReturnLength = *ReturnLength;
+                }
 
                 OBJECT_ALL_INFORMATION* pObjectAllInfo = (OBJECT_ALL_INFORMATION*)ObjectInformation;
                 unsigned char* pObjInfoLocation = (unsigned char*)pObjectAllInfo->ObjectTypeInformation;
@@ -978,14 +1003,7 @@ static NTSTATUS NTAPI HookNtQueryObject(
                 if(ReturnLength != nullptr && TempReturnLength < ReturnedLength)
                     ReturnedLength = TempReturnLength;
                 unsigned char* BufferEnd = (unsigned char*)ObjectInformation + ReturnedLength;
-                if(BufferEnd < (unsigned char*)ObjectInformation)
-                {
-                    RESTORE_RETURNLENGTH();
-                    return ret;
-                }
-
-                DEBUG_OBJECT_CONTRIBUTION Contribution;
-                if(QueryDebugObjectContribution(&Contribution))
+                if(BufferEnd >= (unsigned char*)ObjectInformation)
                 {
                     // ReturnLength is the authoritative byte bound. Use the
                     // native object count too unless ReturnLength overwrote it.
@@ -1024,21 +1042,28 @@ static NTSTATUS NTAPI HookNtQueryObject(
                             *(WCHAR*)(InlineTypeName + DebugObject.Length) == L'\0';
                         if(DescriptorMatches || NameMatches)
                         {
-                            Log("[TITANHIDE] DebugObject by %d\r\n", pid);
-                            RemoveDebugObjectContribution(pObjectTypeInfo, &Contribution);
+                            DEBUG_OBJECT_CONTRIBUTION Contribution;
+                            if(QueryDebugObjectContribution(&Contribution))
+                            {
+                                if(ARGUMENT_PRESENT(ReturnLength))
+                                    ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+                                Log("[TITANHIDE] DebugObject by %d\r\n", pid);
+                                RemoveDebugObjectContribution(pObjectTypeInfo, &Contribution);
+                                RESTORE_RETURNLENGTH();
+                            }
                             break;
                         }
 
                         SIZE_T InlineAllocationLength = 0;
+                        const USHORT MaximumLength = pObjectTypeInfo->TypeName.MaximumLength;
                         if(!RangesOverlap(&pObjectTypeInfo->TypeName.MaximumLength,
                                           sizeof(pObjectTypeInfo->TypeName.MaximumLength),
                                           ReturnLength,
                                           sizeof(ULONG)) &&
-                                pObjectTypeInfo->TypeName.MaximumLength >= sizeof(WCHAR) &&
-                                pObjectTypeInfo->TypeName.MaximumLength <=
-                                    (SIZE_T)(BufferEnd - InlineTypeName))
+                                MaximumLength >= sizeof(WCHAR) &&
+                                MaximumLength <= (SIZE_T)(BufferEnd - InlineTypeName))
                         {
-                            InlineAllocationLength = pObjectTypeInfo->TypeName.MaximumLength;
+                            InlineAllocationLength = MaximumLength;
                         }
                         else
                         {
@@ -1062,8 +1087,6 @@ static NTSTATUS NTAPI HookNtQueryObject(
                         ObjectsVisited++;
                     }
                 }
-
-                RESTORE_RETURNLENGTH();
             }
             __except(EXCEPTION_EXECUTE_HANDLER)
             {
