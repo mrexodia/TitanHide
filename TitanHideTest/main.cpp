@@ -688,6 +688,42 @@ bool CheckProcessDebugFlagsContract()
         }
     }
 
+    // Verify ProcessDebugPort (7) native contracts: value=0, ReturnLength,
+    // overlap order, and access-denied on PROCESS_QUERY_LIMITED_INFORMATION.
+    {
+        const UINT ProcessDebugPortClass = 7;
+        const NTSTATUS StatusAccessDenied = (NTSTATUS)0xC0000022L;
+        ULONG_PTR DebugPort = (ULONG_PTR)-1;
+        ReturnLength = 0;
+        Status = NtQIP(GetCurrentProcess(), ProcessDebugPortClass, &DebugPort, sizeof(DebugPort), &ReturnLength);
+        if(!NT_SUCCESS(Status) || DebugPort != 0 || ReturnLength != sizeof(DebugPort))
+        {
+            printf("ProcessDebugPort contract mismatch: %08X, %p, %u\n", Status, (void*)DebugPort, ReturnLength);
+            Detected = true;
+        }
+
+        DebugPort = (ULONG_PTR)-1;
+        Status = NtQIP(GetCurrentProcess(), ProcessDebugPortClass, &DebugPort, sizeof(DebugPort), (PULONG)&DebugPort);
+        if(!NT_SUCCESS(Status) || DebugPort != sizeof(DebugPort))
+        {
+            printf("ProcessDebugPort overlap contract mismatch: %08X, %p\n", Status, (void*)DebugPort);
+            Detected = true;
+        }
+
+        HANDLE LimitedProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        if(LimitedProcess != nullptr)
+        {
+            DebugPort = (ULONG_PTR)-1;
+            Status = NtQIP(LimitedProcess, ProcessDebugPortClass, &DebugPort, sizeof(DebugPort), &ReturnLength);
+            CloseHandle(LimitedProcess);
+            if(Status != StatusAccessDenied || DebugPort != (ULONG_PTR)-1)
+            {
+                printf("ProcessDebugPort limited-handle contract mismatch: %08X\n", Status);
+                Detected = true;
+            }
+        }
+    }
+
     return Detected;
 }
 

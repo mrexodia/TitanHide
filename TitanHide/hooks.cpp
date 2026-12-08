@@ -1228,10 +1228,75 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
                    SystemInformationLength,
                    ReturnLength);
 
+    const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+
+    // Handle fixed-size kernel debugger queries via a kernel stack buffer so
+    // real KdDebuggerEnabled state never transiently appears in user memory.
+    if(SystemInformation != nullptr &&
+            Hider::IsHidden(pid, HideSystemDebuggerInformation))
+    {
+        ULONG ExpectedLength = 0;
+        UCHAR Sanitized[4] = {};
+        const char* LogName = nullptr;
+        if(SystemInformationClass == SystemKernelDebuggerInformation &&
+                SystemInformationLength == 2)
+        {
+            ExpectedLength = 2;
+            Sanitized[0] = FALSE; // DebuggerEnabled
+            Sanitized[1] = TRUE;  // DebuggerNotPresent
+            LogName = "SystemKernelDebuggerInformation";
+        }
+        else if(SystemInformationClass == SystemKernelDebuggerInformationEx &&
+                SystemInformationLength == 3)
+        {
+            ExpectedLength = 3;
+            Sanitized[0] = FALSE; // DebuggerAllowed
+            Sanitized[1] = FALSE; // DebuggerEnabled
+            Sanitized[2] = FALSE; // DebuggerPresent
+            LogName = "SystemKernelDebuggerInformationEx";
+        }
+        else if(SystemInformationClass == SystemKernelDebuggerFlags &&
+                SystemInformationLength == sizeof(UCHAR))
+        {
+            ExpectedLength = sizeof(UCHAR);
+            Sanitized[0] = 0;
+            LogName = "SystemKernelDebuggerFlags";
+        }
+
+        if(ExpectedLength != 0)
+        {
+            UCHAR KernelScratch[4] = {};
+            ULONG KernelReturnLength = 0;
+            const NTSTATUS QueryStatus = Undocumented::ZwQuerySystemInformation(
+                                             SystemInformationClass,
+                                             KernelScratch,
+                                             ExpectedLength,
+                                             &KernelReturnLength);
+            if(NT_SUCCESS(QueryStatus))
+            {
+                Log("[TITANHIDE] %s by %d\r\n", LogName, pid);
+                __try
+                {
+                    ProbeForWrite(SystemInformation, ExpectedLength, 1);
+                    if(ARGUMENT_PRESENT(ReturnLength))
+                        ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+
+                    RtlCopyMemory(SystemInformation, Sanitized, ExpectedLength);
+                    if(ARGUMENT_PRESENT(ReturnLength))
+                        *ReturnLength = KernelReturnLength;
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    return GetExceptionCode();
+                }
+                return QueryStatus;
+            }
+        }
+    }
+
     NTSTATUS ret = Undocumented::NtQuerySystemInformation(SystemInformationClass, SystemInformation, SystemInformationLength, ReturnLength);
     if(NT_SUCCESS(ret))
     {
-        const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
         if(SystemInformationClass == SystemKernelDebuggingAllowed)
         {
             if(Hider::IsHidden(pid, HideSystemDebuggerInformation))
@@ -1655,6 +1720,74 @@ static NTSTATUS NTAPI HookNtQueryObject(
     return ret;
 }
 
+static NTSTATUS WriteFixedProcessQueryResult(
+    IN HANDLE ProcessHandle,
+    OUT PVOID ProcessInformation,
+    IN ULONG OutputSize,
+    OUT PULONG ReturnLength,
+    IN const void* OutputData,
+    IN NTSTATUS SuccessStatus)
+{
+    // Match native NtQueryInformationProcess validation order without invoking
+    // the original service into user memory (eliminating TOCTOU races and
+    // preventing DbgkOpenProcessDebugPort handle leaks):
+    // 1. ProcessInformation 4-byte alignment and user-space range
+    // 2. ReturnLength writeability probe
+    // 3. Process handle access validation (PROCESS_QUERY_INFORMATION)
+    // 4. ProcessInformation writeability probe and output writes
+    if(((ULONG_PTR)ProcessInformation & (sizeof(ULONG) - 1)) != 0)
+        return STATUS_DATATYPE_MISALIGNMENT;
+
+    const ULONG_PTR OutputAddress = (ULONG_PTR)ProcessInformation;
+    if(OutputAddress >= MmUserProbeAddress ||
+            MmUserProbeAddress - OutputAddress < OutputSize)
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    if(ReturnLength != nullptr)
+    {
+        __try
+        {
+            ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            return GetExceptionCode();
+        }
+    }
+
+    PEPROCESS Process;
+    NTSTATUS Status = ObReferenceObjectByHandle(ProcessHandle,
+                      PROCESS_QUERY_INFORMATION,
+                      *PsProcessType,
+                      ExGetPreviousMode(),
+                      (PVOID*)&Process,
+                      nullptr);
+    if(!NT_SUCCESS(Status))
+        return Status;
+
+    ObDereferenceObject(Process);
+
+    __try
+    {
+        ProbeForWrite(ProcessInformation, OutputSize, 1);
+
+        if(ReturnLength != nullptr)
+            ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+
+        RtlCopyMemory(ProcessInformation, OutputData, OutputSize);
+
+        if(ReturnLength != nullptr)
+            *ReturnLength = OutputSize;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+    return SuccessStatus;
+}
+
 static NTSTATUS NTAPI HookNtQueryInformationProcess(
     IN HANDLE ProcessHandle,
     IN PROCESSINFOCLASS ProcessInformationClass,
@@ -1667,122 +1800,58 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
     if(ExGetPreviousMode() == KernelMode)
         return Undocumented::NtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
 
-    ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
-
-    // Handle ProcessDebugObjectHandle early (including nullptr output so a
-    // faulting native call cannot leak a real DebugObject handle into the
-    // caller's handle table via DbgkOpenProcessDebugPort).
     if(ProcessInformationClass == ProcessDebugObjectHandle &&
-            ProcessInformationLength == sizeof(HANDLE) &&
-            Hider::IsHidden(pid, HideProcessDebugObjectHandle))
+            ProcessInformationLength == sizeof(HANDLE))
     {
-        // Match native validation order:
-        // 1. ProcessInformation alignment and user-space range (without paging)
-        // 2. ReturnLength writeability probe
-        // 3. Process handle access validation (PROCESS_QUERY_INFORMATION)
-        // 4. ProcessInformation writeability probe and output writes
-        if(((ULONG_PTR)ProcessInformation & (sizeof(ULONG) - 1)) != 0)
-            return STATUS_DATATYPE_MISALIGNMENT;
-
-        const ULONG_PTR OutputAddress = (ULONG_PTR)ProcessInformation;
-        if(OutputAddress >= MmUserProbeAddress ||
-                MmUserProbeAddress - OutputAddress < sizeof(HANDLE))
+        const ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
+        if(Hider::IsHidden(pid, HideProcessDebugObjectHandle))
         {
-            return STATUS_ACCESS_VIOLATION;
-        }
-
-        if(ReturnLength != nullptr)
-        {
-            __try
-            {
-                ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
-            }
-            __except(EXCEPTION_EXECUTE_HANDLER)
-            {
-                return GetExceptionCode();
-            }
-        }
-
-        PEPROCESS Process;
-        NTSTATUS Status = ObReferenceObjectByHandle(ProcessHandle,
-                          PROCESS_QUERY_INFORMATION,
-                          *PsProcessType,
-                          ExGetPreviousMode(),
-                          (PVOID*)&Process,
-                          nullptr);
-        if(!NT_SUCCESS(Status))
-            return Status;
-
-        // (The kernel calls DbgkOpenProcessDebugPort here)
-
-        ObDereferenceObject(Process);
-
-        __try
-        {
-            // Alignment and user range were checked above; probe writeability
-            // only after the process handle passes access validation.
-            ProbeForWrite(ProcessInformation, sizeof(HANDLE), 1);
-
-            if(ReturnLength != nullptr)
-                ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
-
-            *(PHANDLE)ProcessInformation = nullptr;
-
-            if(ReturnLength != nullptr)
-                *ReturnLength = sizeof(HANDLE);
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            return GetExceptionCode();
-        }
-        return STATUS_PORT_NOT_SET;
-    }
-
-    NTSTATUS ret = Undocumented::NtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
-    if(NT_SUCCESS(ret) &&
-            ProcessInformation &&
-            ProcessInformationClass != ProcessBasicInformation) //prevent stack overflow
-    {
-        if(ProcessInformationClass == ProcessDebugFlags)
-        {
-            if(Hider::IsHidden(pid, HideProcessDebugFlags))
-            {
-                Log("[TITANHIDE] ProcessDebugFlags by %d\r\n", pid);
-                __try
-                {
-                    BACKUP_RETURNLENGTH();
-
-                    *(unsigned int*)ProcessInformation = Hider::GetDebugFlags(pid);
-
-                    RESTORE_RETURNLENGTH();
-                }
-                __except(EXCEPTION_EXECUTE_HANDLER)
-                {
-                    ret = GetExceptionCode();
-                }
-            }
-        }
-        else if(ProcessInformationClass == ProcessDebugPort)
-        {
-            if(Hider::IsHidden(pid, HideProcessDebugPort))
-            {
-                Log("[TITANHIDE] ProcessDebugPort by %d\r\n", pid);
-                __try
-                {
-                    BACKUP_RETURNLENGTH();
-
-                    *(ULONG_PTR*)ProcessInformation = 0;
-
-                    RESTORE_RETURNLENGTH();
-                }
-                __except(EXCEPTION_EXECUTE_HANDLER)
-                {
-                    ret = GetExceptionCode();
-                }
-            }
+            HANDLE NullDebugObject = nullptr;
+            return WriteFixedProcessQueryResult(
+                       ProcessHandle,
+                       ProcessInformation,
+                       sizeof(HANDLE),
+                       ReturnLength,
+                       &NullDebugObject,
+                       STATUS_PORT_NOT_SET);
         }
     }
-    return ret;
+    else if(ProcessInformationClass == ProcessDebugFlags &&
+            ProcessInformationLength == sizeof(ULONG))
+    {
+        const ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
+        if(Hider::IsHidden(pid, HideProcessDebugFlags))
+        {
+            Log("[TITANHIDE] ProcessDebugFlags by %d\r\n", pid);
+            ULONG DebugFlags = Hider::GetDebugFlags(pid);
+            return WriteFixedProcessQueryResult(
+                       ProcessHandle,
+                       ProcessInformation,
+                       sizeof(ULONG),
+                       ReturnLength,
+                       &DebugFlags,
+                       STATUS_SUCCESS);
+        }
+    }
+    else if(ProcessInformationClass == ProcessDebugPort &&
+            ProcessInformationLength == sizeof(ULONG_PTR))
+    {
+        const ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
+        if(Hider::IsHidden(pid, HideProcessDebugPort))
+        {
+            Log("[TITANHIDE] ProcessDebugPort by %d\r\n", pid);
+            ULONG_PTR DebugPort = 0;
+            return WriteFixedProcessQueryResult(
+                       ProcessHandle,
+                       ProcessInformation,
+                       sizeof(ULONG_PTR),
+                       ReturnLength,
+                       &DebugPort,
+                       STATUS_SUCCESS);
+        }
+    }
+
+    return Undocumented::NtQueryInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
 }
 
 static NTSTATUS NTAPI HookNtSetInformationProcess(
