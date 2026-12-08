@@ -162,19 +162,22 @@ extern "C" NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRI
     }
     Log("[TITANHIDE] Device %.*ws created successfully!\r\n", DeviceName.Length / sizeof(WCHAR), DeviceName.Buffer);
 
-    //create symbolic link
+    //create symbolic link while DO_DEVICE_INITIALIZING is still set so
+    //user-mode writes cannot race with Hooks::Initialize().
     DeviceObject->Flags |= DO_BUFFERED_IO;
-    DeviceObject->Flags &= (~DO_DEVICE_INITIALIZING);
     status = IoCreateSymbolicLink(&Win32Device, &DeviceName);
     if(!NT_SUCCESS(status))
     {
         Log("[TITANHIDE] IoCreateSymbolicLink Error...\r\n");
+        IoDeleteDevice(DeviceObject);
         return status;
     }
     Log("[TITANHIDE] Symbolic link %.*ws->%.*ws created!\r\n", Win32Device.Length / sizeof(WCHAR), Win32Device.Buffer, DeviceName.Length / sizeof(WCHAR), DeviceName.Buffer);
 
-    //initialize hooking
+    //initialize hooking before exposing the device to user-mode I/O
     Log("[TITANHIDE] Hooks::Initialize() hooked %d functions\r\n", Hooks::Initialize());
+
+    DeviceObject->Flags &= (~DO_DEVICE_INITIALIZING);
 
     return STATUS_SUCCESS;
 }
