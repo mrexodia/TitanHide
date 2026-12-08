@@ -560,6 +560,61 @@ bool CheckGetContextFailureContract()
         VirtualFree(Page, 0, MEM_RELEASE);
     }
 
+    // CONTEXT_ALL | CONTEXT_XSTATE requires copying the full CONTEXT_EX region
+    // (including aligned XState payload), both for writable and read-only buffers.
+    DWORD ExtendedSize = 0;
+    const DWORD ExtendedFlags = CONTEXT_ALL | CONTEXT_XSTATE;
+    if(!InitializeContext(nullptr, ExtendedFlags, nullptr, &ExtendedSize) &&
+            GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+            ExtendedSize > sizeof(CONTEXT))
+    {
+        SIZE_T AllocSize = ((SIZE_T)ExtendedSize + 4095) & ~(SIZE_T)4095;
+        PVOID ExtendedBuffer = VirtualAlloc(
+                                   nullptr, AllocSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if(ExtendedBuffer != nullptr)
+        {
+            PCONTEXT ExtendedContext = nullptr;
+            if(InitializeContext(ExtendedBuffer, ExtendedFlags, &ExtendedContext, &ExtendedSize))
+            {
+                HANDLE SuspendedThread = CreateThread(
+                                             nullptr, 0, ContractThreadProc, nullptr, CREATE_SUSPENDED, nullptr);
+                if(SuspendedThread != nullptr)
+                {
+                    NTSTATUS Status = NtGCT(SuspendedThread, ExtendedContext);
+                    if(!NT_SUCCESS(Status))
+                    {
+                        printf("NtGetContextThread(CONTEXT_XSTATE) setup failed: %08X\n", Status);
+                        Detected = true;
+                    }
+                    else
+                    {
+                        ExtendedContext->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
+                        Status = NtSCT(SuspendedThread, ExtendedContext);
+                        if(!NT_SUCCESS(Status))
+                        {
+                            printf("NtSetContextThread(CONTEXT_XSTATE) writable mismatch: %08X\n", Status);
+                            Detected = true;
+                        }
+
+                        DWORD OldProtect = 0;
+                        if(VirtualProtect(ExtendedBuffer, AllocSize, PAGE_READONLY, &OldProtect))
+                        {
+                            Status = NtSCT(SuspendedThread, ExtendedContext);
+                            if(!NT_SUCCESS(Status))
+                            {
+                                printf("NtSetContextThread(CONTEXT_XSTATE) PAGE_READONLY mismatch: %08X\n", Status);
+                                Detected = true;
+                            }
+                        }
+                    }
+                    TerminateThread(SuspendedThread, 0);
+                    CloseHandle(SuspendedThread);
+                }
+            }
+            VirtualFree(ExtendedBuffer, 0, MEM_RELEASE);
+        }
+    }
+
     return Detected;
 }
 

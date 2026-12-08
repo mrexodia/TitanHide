@@ -1823,35 +1823,96 @@ static NTSTATUS NTAPI HookNtSetContextThread(
 
     // Copy into a temporary user-mode RW buffer so PAGE_READONLY Context
     // inputs cannot bypass stripping and user memory is never mutated in-place.
-    PVOID UserContext = nullptr;
-    SIZE_T RegionSize = sizeof(CONTEXT);
+    // When CONTEXT_XSTATE (0x40) is set, preserve the entire CONTEXT_EX region
+    // and its 64-byte alignment so AVX/extended state remains intact.
+    PUCHAR CopySource = (PUCHAR)Context;
+    SIZE_T CopyLength = sizeof(CONTEXT);
+    SIZE_T ContextOffsetInCopy = 0;
+
+    if((OriginalContextFlags & 0x40) != 0)
+    {
+        struct CONTEXT_CHUNK_LOCAL
+        {
+            LONG Offset;
+            ULONG Length;
+        };
+        struct CONTEXT_EX_LOCAL
+        {
+            CONTEXT_CHUNK_LOCAL All;
+            CONTEXT_CHUNK_LOCAL Legacy;
+            CONTEXT_CHUNK_LOCAL XState;
+        };
+
+        CONTEXT_EX_LOCAL ContextEx = {};
+        const PUCHAR ContextExAddress = (PUCHAR)(Context + 1);
+        __try
+        {
+            ProbeForRead(ContextExAddress, sizeof(ContextEx), 1);
+            RtlCopyMemory(&ContextEx, ContextExAddress, sizeof(ContextEx));
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            return Undocumented::NtSetContextThread(ThreadHandle, Context);
+        }
+
+        constexpr ULONG MaximumExtendedContextSize = 64 * 1024;
+        if(ContextEx.All.Offset > -(LONG)sizeof(CONTEXT) ||
+                ContextEx.All.Length < sizeof(CONTEXT) + sizeof(ContextEx) ||
+                ContextEx.All.Length > MaximumExtendedContextSize)
+        {
+            return Undocumented::NtSetContextThread(ThreadHandle, Context);
+        }
+
+        const ULONG_PTR AllStartAddress =
+            (ULONG_PTR)ContextExAddress + (LONG_PTR)ContextEx.All.Offset;
+        if(AllStartAddress > (ULONG_PTR)Context ||
+                AllStartAddress >= MmUserProbeAddress ||
+                MmUserProbeAddress - AllStartAddress < ContextEx.All.Length)
+        {
+            return Undocumented::NtSetContextThread(ThreadHandle, Context);
+        }
+
+        const SIZE_T OffsetInAll = (SIZE_T)((ULONG_PTR)Context - AllStartAddress);
+        if(OffsetInAll > ContextEx.All.Length - sizeof(CONTEXT) - sizeof(ContextEx))
+            return Undocumented::NtSetContextThread(ThreadHandle, Context);
+
+        CopySource = (PUCHAR)AllStartAddress;
+        CopyLength = ContextEx.All.Length;
+        ContextOffsetInCopy = OffsetInAll;
+    }
+
+    const SIZE_T AlignOffset = (ULONG_PTR)CopySource & 63;
+    PVOID UserAllocation = nullptr;
+    SIZE_T RegionSize = AlignOffset + CopyLength;
     if(NT_SUCCESS(ZwAllocateVirtualMemory(
                       NtCurrentProcess(),
-                      &UserContext,
+                      &UserAllocation,
                       0,
                       &RegionSize,
                       MEM_COMMIT | MEM_RESERVE,
                       PAGE_READWRITE)))
     {
         NTSTATUS Status = STATUS_UNSUCCESSFUL;
-        bool Copied = false;
+        PCONTEXT CopiedContext = nullptr;
         __try
         {
-            ProbeForRead(Context, sizeof(CONTEXT), 1);
-            RtlCopyMemory(UserContext, Context, sizeof(CONTEXT));
-            ((PCONTEXT)UserContext)->ContextFlags &= ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
-            Copied = true;
+            ProbeForRead(CopySource, CopyLength, 1);
+            PUCHAR CopiedBase = (PUCHAR)UserAllocation + AlignOffset;
+            RtlCopyMemory(CopiedBase, CopySource, CopyLength);
+            CopiedContext = (PCONTEXT)(CopiedBase + ContextOffsetInCopy);
+            CopiedContext->ContextFlags &= ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
         {
+            CopiedContext = nullptr;
             Status = GetExceptionCode();
         }
 
-        if(Copied)
-            Status = Undocumented::NtSetContextThread(ThreadHandle, (PCONTEXT)UserContext);
+        if(CopiedContext != nullptr)
+            Status = Undocumented::NtSetContextThread(ThreadHandle, CopiedContext);
 
         RegionSize = 0;
-        ZwFreeVirtualMemory(NtCurrentProcess(), &UserContext, &RegionSize, MEM_RELEASE);
+        ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
         return Status;
     }
 
