@@ -308,7 +308,10 @@ static VOID NTAPI ProcessNotifyCallback(
 {
     UNREFERENCED_PARAMETER(ParentId);
     if(!Create)
+    {
+        Hider::ProcessTerminated((ULONG)(ULONG_PTR)ProcessId);
         Hooks::ClearVirtualThreadHides((ULONG)(ULONG_PTR)ProcessId, false);
+    }
 }
 
 bool Hooks::RegisterVirtualThreadHide(PETHREAD Thread)

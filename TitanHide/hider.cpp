@@ -177,3 +177,13 @@ bool Hider::IsHidden(ULONG Pid, HIDE_TYPE Type)
     KeReleaseSpinLock(&HideEntriesLock, Irql);
     return Hidden;
 }
+
+void Hider::ProcessTerminated(ULONG Pid)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&HideEntriesLock, &Irql);
+    const int FoundEntry = EntryFind(Pid);
+    if(FoundEntry != -1)
+        EntryDel(FoundEntry);
+    KeReleaseSpinLock(&HideEntriesLock, Irql);
+}
