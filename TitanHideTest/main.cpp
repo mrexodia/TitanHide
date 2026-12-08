@@ -1054,7 +1054,7 @@ bool CheckSystemHandleDebugObjectContract()
     }
 
     ULONG TypesSize = 0;
-    Status = NtQO(nullptr, ObjectTypesInformation, nullptr, 0, &TypesSize);
+    Status = NtQO(nullptr, ObjectTypesInformation, &TypesSize, sizeof(TypesSize), &TypesSize);
     if(Status == (NTSTATUS)0xC0000004L && TypesSize != 0)
     {
         const ULONG AllocSize = TypesSize + 0x10000;
@@ -1357,7 +1357,7 @@ bool CheckObjectTypesInformationOverlapContract()
         return false;
 
     ULONG Size = 0;
-    NTSTATUS Status = NtQO(nullptr, ObjectTypesInformation, nullptr, 0, &Size);
+    NTSTATUS Status = NtQO(nullptr, ObjectTypesInformation, &Size, sizeof(Size), &Size);
     if(Status != (NTSTATUS)0xC0000004L || Size == 0)
         return false;
 
