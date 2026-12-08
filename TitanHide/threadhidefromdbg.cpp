@@ -193,17 +193,6 @@ Exit:
     return Status;
 }
 
-// Reapply a preexisting flag only as immediate rollback when a DKOM clear
-// cannot be virtualized. Intercepted set/create requests never call this.
-VOID RestoreHideFromDebugger(_In_ PETHREAD Thread)
-{
-    if(CrossThreadFlagsOffset != 0)
-    {
-        LONG* CrossThreadFlagsAddress = (LONG*)((ULONG_PTR)Thread + CrossThreadFlagsOffset);
-        InterlockedOr(CrossThreadFlagsAddress, PS_CROSS_THREAD_FLAGS_HIDEFROMDBG);
-    }
-}
-
 // There is no kernel API to clear HideFromDebugger on threads that already
 // have it, so use DKOM and preserve its observable query state virtually.
 NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
@@ -248,20 +237,23 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
                 Status = PsLookupThreadByThreadId(Entry->Threads[i].ClientId.UniqueThread, &Thread);
                 if(NT_SUCCESS(Status))
                 {
-                    LONG* CrossThreadFlagsAddress = (LONG*)((ULONG_PTR)Thread + CrossThreadFlagsOffset);
-                    if((InterlockedAnd(CrossThreadFlagsAddress, ~PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
+                    if(PsGetProcessId(PsGetThreadProcess(Thread)) == (HANDLE)(ULONG_PTR)Pid)
                     {
-                        if(Hooks::RegisterVirtualThreadHide(Thread))
+                        LONG* CrossThreadFlagsAddress = (LONG*)((ULONG_PTR)Thread + CrossThreadFlagsOffset);
+                        if(((*(volatile LONG*)CrossThreadFlagsAddress) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
                         {
-                            NumThreadFlagsStripped++;
-                            Log("[TITANHIDE] Stripped ThreadHideFromDebugger flag from PID %u, TID %u!\r\n",
-                                Pid, (ULONG)(ULONG_PTR)Entry->Threads[i].ClientId.UniqueThread);
-                        }
-                        else
-                        {
-                            // Keep native observable state if virtualization could
-                            // not be registered.
-                            RestoreHideFromDebugger(Thread);
+                            // Register virtual state before clearing the one-way physical bit
+                            // so concurrent ThreadHideFromDebugger queries never observe FALSE
+                            // and failed registrations leave native state intact.
+                            if(Hooks::RegisterVirtualThreadHide(Thread))
+                            {
+                                if((InterlockedAnd(CrossThreadFlagsAddress, ~PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
+                                {
+                                    NumThreadFlagsStripped++;
+                                    Log("[TITANHIDE] Stripped ThreadHideFromDebugger flag from PID %u, TID %u!\r\n",
+                                        Pid, (ULONG)(ULONG_PTR)Entry->Threads[i].ClientId.UniqueThread);
+                                }
+                            }
                         }
                     }
                     ObDereferenceObject(Thread);

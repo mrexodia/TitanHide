@@ -560,6 +560,10 @@ public:
         IN HANDLE ThreadHandle OPTIONAL,
         IN NTSTATUS ExitStatus);
 
+    static NTSTATUS NTAPI NtResumeThread(
+        IN HANDLE ThreadHandle,
+        OUT PULONG PreviousSuspendCount OPTIONAL);
+
     static NTSTATUS NTAPI ZwCreateThreadEx(
         OUT PHANDLE ThreadHandle,
         IN ACCESS_MASK DesiredAccess,

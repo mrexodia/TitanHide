@@ -149,6 +149,11 @@ typedef NTSTATUS(NTAPI* NTTERMINATETHREAD)(
     IN NTSTATUS ExitStatus
 );
 
+typedef NTSTATUS(NTAPI* NTRESUMETHREAD)(
+    IN HANDLE ThreadHandle,
+    OUT PULONG PreviousSuspendCount OPTIONAL
+);
+
 static ZWQUERYINFORMATIONPROCESS ZwQIP = 0;
 static NTQUERYINFORMATIONTHREAD NtQIT = 0;
 static NTQUERYOBJECT NtQO = 0;
@@ -169,6 +174,7 @@ static ZWCREATETHREADEX ZwCrThrEx = 0;
 static NTCREATETHREADEX NtCrThrEx = 0;
 static ZWTERMINATETHREAD ZwTermThr = 0;
 static NTTERMINATETHREAD NtTermThr = 0;
+static NTRESUMETHREAD NtResThr = 0;
 
 NTSTATUS NTAPI Undocumented::ZwQueryInformationProcess(
     IN HANDLE ProcessHandle,
@@ -357,6 +363,13 @@ NTSTATUS NTAPI Undocumented::NtTerminateThread(
     return NtTermThr(ThreadHandle, ExitStatus);
 }
 
+NTSTATUS NTAPI Undocumented::NtResumeThread(
+    IN HANDLE ThreadHandle,
+    OUT PULONG PreviousSuspendCount OPTIONAL)
+{
+    return NtResThr(ThreadHandle, PreviousSuspendCount);
+}
+
 bool Undocumented::UndocumentedInit()
 {
     //Exported kernel functions after this
@@ -501,6 +514,12 @@ bool Undocumented::UndocumentedInit()
     {
         NtTermThr = (NTTERMINATETHREAD)SSDT::GetFunctionAddress("NtTerminateThread");
         if(!NtTermThr)
+            return false;
+    }
+    if(!NtResThr)
+    {
+        NtResThr = (NTRESUMETHREAD)SSDT::GetFunctionAddress("NtResumeThread");
+        if(!NtResThr)
             return false;
     }
     return true;

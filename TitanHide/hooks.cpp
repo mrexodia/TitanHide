@@ -31,6 +31,7 @@ struct VIRTUAL_THREAD_HIDE_ENTRY
 static VIRTUAL_THREAD_HIDE_ENTRY gVirtualThreadHideEntries[MAX_VIRTUAL_THREAD_HIDE_ENTRIES];
 static ULONG gVirtualThreadHideEntryCount = 0;
 static KSPIN_LOCK gVirtualThreadHideLock;
+static bool gProcessNotifyRegistered = false;
 
 //https://forum.tuts4you.com/topic/40011-debugme-vmprotect-312-build-886-anti-debug-method-improved/#comment-192824
 //https://github.com/x64dbg/ScyllaHide/issues/47
@@ -280,11 +281,44 @@ static void InitializeDebugObjectTypeSignature()
     }
 }
 
+static void RemoveVirtualThreadHide(PETHREAD Thread)
+{
+    PETHREAD RemovedThread = nullptr;
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualThreadHideLock, &Irql);
+    for(ULONG i = 0; i < gVirtualThreadHideEntryCount; i++)
+    {
+        if(gVirtualThreadHideEntries[i].Thread == Thread)
+        {
+            RemovedThread = gVirtualThreadHideEntries[i].Thread;
+            gVirtualThreadHideEntries[i] =
+                gVirtualThreadHideEntries[--gVirtualThreadHideEntryCount];
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
+    if(RemovedThread != nullptr)
+        ObDereferenceObject(RemovedThread);
+}
+
+static VOID NTAPI ProcessNotifyCallback(
+    IN HANDLE ParentId,
+    IN HANDLE ProcessId,
+    IN BOOLEAN Create)
+{
+    UNREFERENCED_PARAMETER(ParentId);
+    if(!Create)
+        Hooks::ClearVirtualThreadHides((ULONG)(ULONG_PTR)ProcessId, false);
+}
+
 bool Hooks::RegisterVirtualThreadHide(PETHREAD Thread)
 {
     VIRTUAL_THREAD_HIDE_ENTRY Entry;
     Entry.ProcessId = PsGetProcessId(PsGetThreadProcess(Thread));
     Entry.Thread = Thread;
+    const ULONG ProcessId = (ULONG)(ULONG_PTR)Entry.ProcessId;
+    if(!Hider::IsHidden(ProcessId, HideThreadHideFromDebugger))
+        return false;
 
     KIRQL Irql;
     KeAcquireSpinLock(&gVirtualThreadHideLock, &Irql);
@@ -293,6 +327,11 @@ bool Hooks::RegisterVirtualThreadHide(PETHREAD Thread)
         if(gVirtualThreadHideEntries[i].Thread == Thread)
         {
             KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
+            if(!Hider::IsHidden(ProcessId, HideThreadHideFromDebugger))
+            {
+                RemoveVirtualThreadHide(Thread);
+                return false;
+            }
             return true;
         }
     }
@@ -326,15 +365,12 @@ bool Hooks::RegisterVirtualThreadHide(PETHREAD Thread)
     if(EvictedThread != nullptr)
         ObDereferenceObject(EvictedThread);
 
-    // Unhide can race with registration. Clear the virtual state if protection
-    // ended; never apply a delayed physical HideFromDebugger request.
-    if(Registered &&
-            !Hider::IsHidden((ULONG)(ULONG_PTR)Entry.ProcessId,
-                             HideThreadHideFromDebugger))
+    // Unhide can race with registration. Remove only this thread if protection
+    // ended so a subsequent HidePid is not wiped out; never apply the physical flag.
+    if(Registered && !Hider::IsHidden(ProcessId, HideThreadHideFromDebugger))
     {
-        Hooks::ClearVirtualThreadHides(
-            (ULONG)(ULONG_PTR)Entry.ProcessId,
-            false);
+        RemoveVirtualThreadHide(Thread);
+        return false;
     }
     return Registered;
 }
@@ -383,33 +419,44 @@ static bool HasVirtualThreadHide(PETHREAD Thread)
     return Found;
 }
 
-static void RegisterCreatedVirtualThreadHide(PHANDLE ThreadHandle)
+static void RegisterCreatedVirtualThreadHide(
+    PHANDLE ThreadHandle,
+    bool ResumeCreatedThread)
 {
+    HANDLE CreatedThreadHandle = nullptr;
+    bool HandleRead = false;
     __try
     {
         ProbeForRead(ThreadHandle, sizeof(HANDLE), 1);
-        const HANDLE CreatedThreadHandle = *ThreadHandle;
-
-        PETHREAD Thread = nullptr;
-        NTSTATUS Status = ObReferenceObjectByHandle(
-                              CreatedThreadHandle,
-                              0,
-                              *PsThreadType,
-                              ExGetPreviousMode(),
-                              (PVOID*)&Thread,
-                              nullptr);
-        if(NT_SUCCESS(Status))
-        {
-            // Keep the physical flag clear even if the bounded virtual-state
-            // table is exhausted. Debugger visibility takes precedence.
-            Hooks::RegisterVirtualThreadHide(Thread);
-            ObDereferenceObject(Thread);
-        }
+        CreatedThreadHandle = *ThreadHandle;
+        HandleRead = true;
     }
     __except(EXCEPTION_EXECUTE_HANDLER)
     {
         NOTHING;
     }
+
+    if(!HandleRead)
+        return;
+
+    PETHREAD Thread = nullptr;
+    NTSTATUS Status = ObReferenceObjectByHandle(
+                          CreatedThreadHandle,
+                          0,
+                          *PsThreadType,
+                          ExGetPreviousMode(),
+                          (PVOID*)&Thread,
+                          nullptr);
+    if(NT_SUCCESS(Status))
+    {
+        // Keep the physical flag clear even if the bounded virtual-state
+        // table is exhausted. Debugger visibility takes precedence.
+        Hooks::RegisterVirtualThreadHide(Thread);
+        ObDereferenceObject(Thread);
+    }
+
+    if(ResumeCreatedThread)
+        Undocumented::NtResumeThread(CreatedThreadHandle, nullptr);
 }
 
 static NTSTATUS NTAPI HookNtQueryInformationThread(
@@ -430,16 +477,15 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
     ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
 
 #ifdef _WIN64 // ThreadWow64Context returns STATUS_INVALID_INFO_CLASS on x86, and STATUS_INVALID_PARAMETER if PreviousMode is kernel
-    ULONG targetPid = Misc::GetProcessIDFromThreadHandle(ThreadHandle);
     if(ThreadInformationClass == ThreadWow64Context &&
             ThreadInformation != nullptr &&
             ThreadInformationLength == sizeof(WOW64_CONTEXT) &&
-            ExGetPreviousMode() != KernelMode &&
             Hider::IsHidden(pid, HideNtGetContextThread) &&
-            Hider::IsHidden(targetPid, HideNtGetContextThread))
+            Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtGetContextThread))
     {
         PWOW64_CONTEXT Wow64Context = (PWOW64_CONTEXT)ThreadInformation;
         ULONG OriginalContextFlags = 0;
+        bool ContextFlagsModified = false;
         bool DebugRegistersRequested = false;
 
         Log("[TITANHIDE] NtGetContextThread by %d\r\n", pid);
@@ -449,6 +495,7 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
             ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
             OriginalContextFlags = Wow64Context->ContextFlags;
             Wow64Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+            ContextFlagsModified = true;
             DebugRegistersRequested = Wow64Context->ContextFlags != OriginalContextFlags;
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
@@ -458,25 +505,28 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
 
         const NTSTATUS Status = Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
 
-        __try
+        if(ContextFlagsModified)
         {
-            ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
-            Wow64Context->ContextFlags = OriginalContextFlags;
-
-            // If debug registers were requested successfully, zero user input.
-            if(NT_SUCCESS(Status) && DebugRegistersRequested)
+            __try
             {
-                Wow64Context->Dr0 = 0;
-                Wow64Context->Dr1 = 0;
-                Wow64Context->Dr2 = 0;
-                Wow64Context->Dr3 = 0;
-                Wow64Context->Dr6 = 0;
-                Wow64Context->Dr7 = 0;
+                ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+                Wow64Context->ContextFlags = OriginalContextFlags;
+
+                // If debug registers were requested successfully, zero user input.
+                if(NT_SUCCESS(Status) && DebugRegistersRequested)
+                {
+                    Wow64Context->Dr0 = 0;
+                    Wow64Context->Dr1 = 0;
+                    Wow64Context->Dr2 = 0;
+                    Wow64Context->Dr3 = 0;
+                    Wow64Context->Dr6 = 0;
+                    Wow64Context->Dr7 = 0;
+                }
             }
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            NOTHING;
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                NOTHING;
+            }
         }
 
         return Status;
@@ -489,33 +539,34 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
     if(NT_SUCCESS(Status) &&
             ThreadInformationClass == ThreadHideFromDebugger)
     {
-        __try
+        PETHREAD Thread = nullptr;
+        NTSTATUS ReferenceStatus = ObReferenceObjectByHandle(
+                                       ThreadHandle,
+                                       0,
+                                       *PsThreadType,
+                                       ExGetPreviousMode(),
+                                       (PVOID*)&Thread,
+                                       nullptr);
+        if(NT_SUCCESS(ReferenceStatus))
         {
-            BACKUP_RETURNLENGTH();
+            const bool VirtuallyHidden = HasVirtualThreadHide(Thread);
+            ObDereferenceObject(Thread);
 
-            PETHREAD Thread = nullptr;
-            NTSTATUS ReferenceStatus = ObReferenceObjectByHandle(
-                                           ThreadHandle,
-                                           0,
-                                           *PsThreadType,
-                                           ExGetPreviousMode(),
-                                           (PVOID*)&Thread,
-                                           nullptr);
-            if(NT_SUCCESS(ReferenceStatus))
+            if(VirtuallyHidden)
             {
-                if(HasVirtualThreadHide(Thread))
+                __try
                 {
+                    BACKUP_RETURNLENGTH();
+                    ProbeForWrite(ThreadInformation, sizeof(BOOLEAN), 1);
                     Log("[TITANHIDE] NtQueryInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
                     *(BOOLEAN*)ThreadInformation = TRUE;
+                    RESTORE_RETURNLENGTH();
                 }
-                ObDereferenceObject(Thread);
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    Status = GetExceptionCode();
+                }
             }
-
-            RESTORE_RETURNLENGTH();
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            Status = GetExceptionCode();
         }
     }
 
@@ -536,13 +587,12 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
                    ThreadInformationLength);
 
     const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    const ULONG targetPid = Misc::GetProcessIDFromThreadHandle(ThreadHandle);
 
     //Bug found by Aguila, thanks!
     if(ThreadInformationClass == ThreadHideFromDebugger && !ThreadInformationLength)
     {
         if(Hider::IsHidden(pid, HideThreadHideFromDebugger) &&
-                Hider::IsHidden(targetPid, HideThreadHideFromDebugger))
+                Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideThreadHideFromDebugger))
         {
             Log("[TITANHIDE] NtSetInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
             PETHREAD Thread;
@@ -567,11 +617,11 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
     else if(ThreadInformationClass == ThreadWow64Context &&
             ThreadInformation != nullptr &&
             ThreadInformationLength == sizeof(WOW64_CONTEXT) &&
-            ExGetPreviousMode() != KernelMode &&
             Hider::IsHidden(pid, HideNtSetContextThread))
     {
         PWOW64_CONTEXT Wow64Context = (PWOW64_CONTEXT)ThreadInformation;
         ULONG OriginalContextFlags = 0;
+        bool ContextFlagsModified = false;
 
         Log("[TITANHIDE] NtSetContextThread by %d\r\n", pid);
 
@@ -580,6 +630,7 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
             ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
             OriginalContextFlags = Wow64Context->ContextFlags;
             Wow64Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+            ContextFlagsModified = true;
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
         {
@@ -588,14 +639,17 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
 
         const NTSTATUS Status = Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
 
-        __try
+        if(ContextFlagsModified)
         {
-            ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
-            Wow64Context->ContextFlags = OriginalContextFlags;
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            NOTHING;
+            __try
+            {
+                ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+                Wow64Context->ContextFlags = OriginalContextFlags;
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                NOTHING;
+            }
         }
 
         return Status;
@@ -1380,14 +1434,22 @@ static NTSTATUS NTAPI HookNtCreateThreadEx(
                    AttributeList);
 
     const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    const ULONG targetPid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
     const bool VirtualizeThreadHide =
         (CreateFlags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER) != 0 &&
         Hider::IsHidden(pid, HideThreadHideFromDebugger) &&
-        Hider::IsHidden(targetPid, HideThreadHideFromDebugger);
+        Hider::IsHidden(Misc::GetProcessIDFromProcessHandle(ProcessHandle), HideThreadHideFromDebugger);
+    bool ForceSuspended = false;
     if(VirtualizeThreadHide)
     {
         CreateFlags &= ~THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER;
+        // Start suspended when we can resume the created handle so the thread
+        // cannot query its own hide state before registration completes.
+        if((CreateFlags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) == 0 &&
+                (DesiredAccess & (THREAD_SUSPEND_RESUME | GENERIC_ALL)) != 0)
+        {
+            CreateFlags |= THREAD_CREATE_FLAGS_CREATE_SUSPENDED;
+            ForceSuspended = true;
+        }
         Log("[TITANHIDE] NtCreateThreadEx with THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER by %u\r\n", pid);
     }
 
@@ -1404,7 +1466,7 @@ static NTSTATUS NTAPI HookNtCreateThreadEx(
                           MaximumStackSize,
                           AttributeList);
     if(NT_SUCCESS(Status) && VirtualizeThreadHide)
-        RegisterCreatedVirtualThreadHide(ThreadHandle);
+        RegisterCreatedVirtualThreadHide(ThreadHandle, ForceSuspended);
     return Status;
 }
 
@@ -1414,6 +1476,7 @@ int Hooks::Initialize()
     KeInitializeMutex(&gDebugPortMutex, 0);
     KeInitializeSpinLock(&gVirtualThreadHideLock);
     gVirtualThreadHideEntryCount = 0;
+    gProcessNotifyRegistered = NT_SUCCESS(PsSetCreateProcessNotifyRoutine(ProcessNotifyCallback, FALSE));
 
     int hook_count = 0;
     hNtQueryInformationProcess = SSDT::Hook("NtQueryInformationProcess", (void*)HookNtQueryInformationProcess);
@@ -1470,6 +1533,12 @@ void Hooks::Deinitialize()
     if((NtBuildNumber & 0xFFFF) >= 6000)
     {
         SSDT::Unhook(hNtCreateThreadEx, true);
+    }
+
+    if(gProcessNotifyRegistered)
+    {
+        PsSetCreateProcessNotifyRoutine(ProcessNotifyCallback, TRUE);
+        gProcessNotifyRegistered = false;
     }
 
     ClearVirtualThreadHides(0, true);

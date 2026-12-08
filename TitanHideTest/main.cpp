@@ -293,6 +293,32 @@ static DWORD WINAPI ContractThreadProc(PVOID)
     return 0;
 }
 
+struct SELF_QUERY_HIDE_CONTEXT
+{
+    NTSTATUS Status;
+    BOOLEAN Hidden;
+    ULONG ReturnLength;
+};
+
+static DWORD WINAPI SelfQueryHideThreadProc(PVOID Parameter)
+{
+    typedef NTSTATUS(NTAPI * NT_QUERY_INFORMATION_THREAD)(
+        HANDLE, ULONG, PVOID, ULONG, PULONG);
+    SELF_QUERY_HIDE_CONTEXT* Context = (SELF_QUERY_HIDE_CONTEXT*)Parameter;
+    NT_QUERY_INFORMATION_THREAD NtQIT = (NT_QUERY_INFORMATION_THREAD)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQueryInformationThread");
+    if(NtQIT == nullptr)
+        return 1;
+    Context->Hidden = FALSE;
+    Context->ReturnLength = 0;
+    Context->Status = NtQIT(GetCurrentThread(),
+                            0x11,
+                            &Context->Hidden,
+                            sizeof(Context->Hidden),
+                            &Context->ReturnLength);
+    return 0;
+}
+
 bool CheckThreadHideFromDebuggerContract()
 {
     typedef NTSTATUS(NTAPI * NT_QUERY_INFORMATION_THREAD)(
@@ -391,6 +417,38 @@ bool CheckThreadHideFromDebuggerContract()
 
     TerminateThread(Thread, 0);
     CloseHandle(Thread);
+
+    // A non-suspended thread created with the hide flag must observe its hidden
+    // state immediately on entry, without a startup race.
+    SELF_QUERY_HIDE_CONTEXT SelfQuery = {};
+    Thread = nullptr;
+    Status = NtCTE(&Thread,
+                   THREAD_ALL_ACCESS,
+                   nullptr,
+                   GetCurrentProcess(),
+                   (PVOID)SelfQueryHideThreadProc,
+                   &SelfQuery,
+                   ThreadCreateFlagsHideFromDebugger,
+                   0,
+                   0,
+                   0,
+                   nullptr);
+    if(!NT_SUCCESS(Status) || Thread == nullptr)
+    {
+        printf("NtCreateThreadEx running hide-state setup failed: %08X\n", Status);
+        return true;
+    }
+
+    WaitForSingleObject(Thread, INFINITE);
+    CloseHandle(Thread);
+    if(!NT_SUCCESS(SelfQuery.Status) ||
+            SelfQuery.Hidden != TRUE ||
+            SelfQuery.ReturnLength != sizeof(SelfQuery.Hidden))
+    {
+        printf("NtCreateThreadEx running hide-state mismatch: %08X, %u, %u\n",
+               SelfQuery.Status, SelfQuery.Hidden, SelfQuery.ReturnLength);
+        Detected = true;
+    }
     return Detected;
 }
 
