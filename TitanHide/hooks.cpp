@@ -663,6 +663,40 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
     return Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
 }
 
+static bool ShouldRaiseHandleCloseExceptions()
+{
+    // Native Windows raises invalid/protected handle close exceptions even
+    // without a debugger when ProcessHandleTracing or strict handle checks are
+    // active. Preserve that contract so handle-tracing probes still observe
+    // the expected exception.
+    ULONG_PTR TraceQuery[2] = {};
+    NTSTATUS Status = Undocumented::ZwQueryInformationProcess(
+                          NtCurrentProcess(),
+                          ProcessHandleTracing,
+                          TraceQuery,
+                          sizeof(TraceQuery),
+                          nullptr);
+    if(Status != STATUS_INVALID_PARAMETER && Status != STATUS_INVALID_INFO_CLASS)
+        return true;
+
+    struct PROCESS_MITIGATION_STRICT_HANDLE_CHECK_LOCAL
+    {
+        ULONG Policy;
+        ULONG Flags;
+    };
+    PROCESS_MITIGATION_STRICT_HANDLE_CHECK_LOCAL PolicyInfo = { 3, 0 }; // ProcessStrictHandleCheckPolicy
+    Status = Undocumented::ZwQueryInformationProcess(
+                 NtCurrentProcess(),
+                 ProcessMitigationPolicy,
+                 &PolicyInfo,
+                 sizeof(PolicyInfo),
+                 nullptr);
+    if(NT_SUCCESS(Status) && (PolicyInfo.Flags & 0x1) != 0)
+        return true;
+
+    return false;
+}
+
 static NTSTATUS NTAPI HookNtClose(
     IN HANDLE Handle)
 {
@@ -670,36 +704,32 @@ static NTSTATUS NTAPI HookNtClose(
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     if(PreviousMode == KernelMode)
         return ObCloseHandle(Handle, KernelMode);
-    if(Hider::IsHidden(pid, HideNtClose))
+    if(Hider::IsHidden(pid, HideNtClose) &&
+            PsGetProcessDebugPort(PsGetCurrentProcess()) != nullptr)
     {
         KeWaitForSingleObject(&gDebugPortMutex, Executive, KernelMode, FALSE, nullptr);
 
-        // Check if this is a valid handle without raising exceptionss
+        // Check if this is a valid handle without raising exceptions
         BOOLEAN AuditOnClose;
         NTSTATUS ObStatus = ObQueryObjectAuditingByHandle(Handle, &AuditOnClose);
 
         NTSTATUS Status;
         if(ObStatus != STATUS_INVALID_HANDLE)  // Don't change the return path for any status except this one
         {
-            BOOLEAN BeingDebugged = PsGetProcessDebugPort(PsGetCurrentProcess()) != nullptr;
             OBJECT_HANDLE_INFORMATION HandleInfo = { 0 };
+            PVOID Object = nullptr;
+            ObStatus = ObReferenceObjectByHandle(Handle,
+                                                 0,
+                                                 nullptr,
+                                                 PreviousMode,
+                                                 &Object,
+                                                 &HandleInfo);
+            if(Object != nullptr)
+                ObDereferenceObject(Object);
 
-            if(BeingDebugged)
-            {
-                // Get handle info so we can check if the handle has the ProtectFromClose bit set
-                PVOID Object = nullptr;
-                ObStatus = ObReferenceObjectByHandle(Handle,
-                                                     0,
-                                                     nullptr,
-                                                     PreviousMode,
-                                                     &Object,
-                                                     &HandleInfo);
-                if(Object != nullptr)
-                    ObDereferenceObject(Object);
-            }
-
-            if(BeingDebugged && NT_SUCCESS(ObStatus) &&
-                    (HandleInfo.HandleAttributes & OBJ_PROTECT_CLOSE))
+            if(NT_SUCCESS(ObStatus) &&
+                    (HandleInfo.HandleAttributes & OBJ_PROTECT_CLOSE) &&
+                    !ShouldRaiseHandleCloseExceptions())
             {
                 // Return STATUS_HANDLE_NOT_CLOSABLE instead of raising an exception
                 Log("[TITANHIDE] NtClose(0x%p) (protected handle) by %d\r\n", Handle, pid);
@@ -709,6 +739,10 @@ static NTSTATUS NTAPI HookNtClose(
             {
                 Status = ObCloseHandle(Handle, PreviousMode);
             }
+        }
+        else if(ShouldRaiseHandleCloseExceptions())
+        {
+            Status = ObCloseHandle(Handle, PreviousMode);
         }
         else
         {
@@ -743,33 +777,71 @@ static NTSTATUS NTAPI HookNtDuplicateObject(
                    DesiredAccess,
                    HandleAttributes,
                    Options);
-    if(Hider::IsHidden(pid, HideNtClose))
+    if(Hider::IsHidden(pid, HideNtClose) && (Options & DUPLICATE_CLOSE_SOURCE))
     {
-        BOOLEAN BeingDebugged = PsGetProcessDebugPort(PsGetCurrentProcess()) != nullptr;
-        if(BeingDebugged && (Options & DUPLICATE_CLOSE_SOURCE))
+        PEPROCESS SourceProcess = nullptr;
+        BOOLEAN Attached = FALSE;
+        KAPC_STATE ApcState;
+        bool SourceLookupReady = false;
+
+        if(SourceProcessHandle == NtCurrentProcess())
         {
-            // Get handle info so we can check if the handle has the ProtectFromClose bit set
-            PVOID Object = nullptr;
-            OBJECT_HANDLE_INFORMATION HandleInfo = { 0 };
-            NTSTATUS Status = ObReferenceObjectByHandle(SourceHandle,
-                              0,
-                              nullptr,
-                              PreviousMode,
-                              &Object,
-                              &HandleInfo);
-
-            if(NT_SUCCESS(Status))
+            SourceProcess = PsGetCurrentProcess();
+            ObReferenceObject(SourceProcess);
+            SourceLookupReady = true;
+        }
+        else
+        {
+            NTSTATUS RefStatus = ObReferenceObjectByHandle(
+                                     SourceProcessHandle,
+                                     PROCESS_DUP_HANDLE,
+                                     *PsProcessType,
+                                     PreviousMode,
+                                     (PVOID*)&SourceProcess,
+                                     nullptr);
+            if(NT_SUCCESS(RefStatus))
             {
-                if(Object != nullptr)
-                    ObDereferenceObject(Object);
-
-                if(HandleInfo.HandleAttributes & OBJ_PROTECT_CLOSE)
+                if(SourceProcess != PsGetCurrentProcess())
                 {
-                    // Prevent a user mode exception from happening when ObDuplicateObject calls NtClose on the source handle.
-                    // Why doesn't our NtClose hook catch this? Because the kernel uses its own RVAs instead of going through the SSDT
-                    Options &= ~DUPLICATE_CLOSE_SOURCE;
+                    KeStackAttachProcess(SourceProcess, &ApcState);
+                    Attached = TRUE;
+                }
+                SourceLookupReady = true;
+            }
+        }
+
+        if(SourceLookupReady)
+        {
+            const bool SourceBeingDebugged = PsGetProcessDebugPort(SourceProcess) != nullptr;
+            if(SourceBeingDebugged && !ShouldRaiseHandleCloseExceptions())
+            {
+                // Inspect SourceHandle in the source process's handle table.
+                PVOID Object = nullptr;
+                OBJECT_HANDLE_INFORMATION HandleInfo = { 0 };
+                NTSTATUS Status = ObReferenceObjectByHandle(SourceHandle,
+                                  0,
+                                  nullptr,
+                                  PreviousMode,
+                                  &Object,
+                                  &HandleInfo);
+
+                if(NT_SUCCESS(Status))
+                {
+                    if(Object != nullptr)
+                        ObDereferenceObject(Object);
+
+                    if(HandleInfo.HandleAttributes & OBJ_PROTECT_CLOSE)
+                    {
+                        // Prevent a user mode exception from happening when ObDuplicateObject calls NtClose on the source handle.
+                        // Why doesn't our NtClose hook catch this? Because the kernel uses its own RVAs instead of going through the SSDT
+                        Options &= ~DUPLICATE_CLOSE_SOURCE;
+                    }
                 }
             }
+
+            if(Attached)
+                KeUnstackDetachProcess(&ApcState);
+            ObDereferenceObject(SourceProcess);
         }
     }
 

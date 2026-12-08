@@ -557,6 +557,136 @@ bool CheckProcessDebugFlagsContract()
     return Detected;
 }
 
+bool CheckHandleTracingAndCloseContract()
+{
+    typedef NTSTATUS(NTAPI * pNtSetInformationProcess)(HANDLE, UINT, PVOID, ULONG);
+    typedef NTSTATUS(NTAPI * pNtClose)(HANDLE);
+    typedef NTSTATUS(NTAPI * pNtDuplicateObject)(HANDLE, HANDLE, HANDLE, PHANDLE, ACCESS_MASK, ULONG, ULONG);
+
+    pNtSetInformationProcess NtSIP = (pNtSetInformationProcess)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtSetInformationProcess");
+    pNtClose NtClo = (pNtClose)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtClose");
+    pNtDuplicateObject NtDup = (pNtDuplicateObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtDuplicateObject");
+    if(NtSIP == nullptr || NtClo == nullptr || NtDup == nullptr)
+        return false;
+
+    const UINT ProcessHandleTracingClass = 32;
+    const NTSTATUS StatusInvalidHandle = (NTSTATUS)0xC0000008L;
+    const NTSTATUS StatusHandleNotClosable = (NTSTATUS)0xC0000235L;
+    bool Detected = false;
+
+    HANDLE ProtectedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if(ProtectedEvent == nullptr)
+        return false;
+    SetHandleInformation(ProtectedEvent, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE);
+
+    // 1. With ProcessHandleTracing enabled, native Windows raises exceptions on
+    //    both invalid and protected handle closes even when not debugged.
+    ULONG TraceEnableFlags = 0;
+    NTSTATUS Status = NtSIP(GetCurrentProcess(),
+                            ProcessHandleTracingClass,
+                            &TraceEnableFlags,
+                            sizeof(TraceEnableFlags));
+    if(NT_SUCCESS(Status))
+    {
+        bool InvalidRaised = false;
+        __try
+        {
+            NtClo((HANDLE)(ULONG_PTR)0x12345678);
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            InvalidRaised = (GetExceptionCode() == StatusInvalidHandle);
+        }
+        if(!InvalidRaised)
+        {
+            printf("ProcessHandleTracing invalid NtClose exception suppressed\n");
+            Detected = true;
+        }
+
+        bool ProtectedRaised = false;
+        __try
+        {
+            NtClo(ProtectedEvent);
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            ProtectedRaised = (GetExceptionCode() == StatusHandleNotClosable);
+        }
+        if(!ProtectedRaised)
+        {
+            printf("ProcessHandleTracing protected NtClose exception suppressed\n");
+            Detected = true;
+        }
+
+        // Disable handle tracing before normal close tests.
+        NtSIP(GetCurrentProcess(), ProcessHandleTracingClass, &TraceEnableFlags, 0);
+    }
+
+    // 2. With handle tracing disabled, invalid and protected closes must return
+    //    status codes without raising exceptions, and DUPLICATE_CLOSE_SOURCE on
+    //    a protected handle must not raise.
+    __try
+    {
+        Status = NtClo((HANDLE)(ULONG_PTR)0x12345678);
+        if(Status != StatusInvalidHandle)
+        {
+            printf("NtClose invalid handle status mismatch: %08X\n", Status);
+            Detected = true;
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        printf("NtClose invalid handle raised exception %08X\n", GetExceptionCode());
+        Detected = true;
+    }
+
+    __try
+    {
+        Status = NtClo(ProtectedEvent);
+        if(Status != StatusHandleNotClosable)
+        {
+            printf("NtClose protected handle status mismatch: %08X\n", Status);
+            Detected = true;
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        printf("NtClose protected handle raised exception %08X\n", GetExceptionCode());
+        Detected = true;
+    }
+
+    HANDLE DuplicatedEvent = nullptr;
+    __try
+    {
+        Status = NtDup(GetCurrentProcess(),
+                       ProtectedEvent,
+                       GetCurrentProcess(),
+                       &DuplicatedEvent,
+                       0,
+                       0,
+                       DUPLICATE_CLOSE_SOURCE);
+        if(!NT_SUCCESS(Status) || DuplicatedEvent == nullptr)
+        {
+            printf("NtDuplicateObject(DUPLICATE_CLOSE_SOURCE) protected mismatch: %08X\n", Status);
+            Detected = true;
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        printf("NtDuplicateObject(DUPLICATE_CLOSE_SOURCE) raised exception %08X\n", GetExceptionCode());
+        Detected = true;
+    }
+
+    if(DuplicatedEvent != nullptr)
+        CloseHandle(DuplicatedEvent);
+    SetHandleInformation(ProtectedEvent, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+    CloseHandle(ProtectedEvent);
+    return Detected;
+}
+
 typedef struct _OBJECT_TYPE_INFORMATION
 {
     UNICODE_STRING TypeName;
@@ -1093,9 +1223,10 @@ int main(int argc, char* argv[])
         const bool ThreadHide = CheckThreadHideFromDebuggerContract();
         const bool GetContextFailure = CheckGetContextFailureContract();
         const bool ObjectTypesOverlap = CheckObjectTypesInformationOverlapContract();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d\n",
-               ProcessDebugObject, ProcessDebugFlags, ThreadHide, GetContextFailure, ObjectTypesOverlap);
-        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || GetContextFailure || ObjectTypesOverlap ? 1 : 0;
+        const bool HandleTracingClose = CheckHandleTracingAndCloseContract();
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d HandleTracing=%d\n",
+               ProcessDebugObject, ProcessDebugFlags, ThreadHide, GetContextFailure, ObjectTypesOverlap, HandleTracingClose);
+        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || GetContextFailure || ObjectTypesOverlap || HandleTracingClose ? 1 : 0;
     }
 
     char title[256] = "";
@@ -1119,6 +1250,7 @@ int main(int argc, char* argv[])
         if(!IsWow64)  // This syscall is not implemented in wow64.dll
             printf("SystemDebugControl: %d\n", CheckSystemDebugControl());
         printf("CheckNtClose: %d\n", CheckNtClose());
+        printf("HandleTracingAndClose: %d\n", CheckHandleTracingAndCloseContract());
         //printf("ThreadHideFromDebugger: %d\n", HideFromDebugger());
         puts("");
         if(argc > 1)
