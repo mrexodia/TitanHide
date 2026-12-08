@@ -624,21 +624,69 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
             Hider::IsHidden(pid, HideNtSetContextThread))
     {
         PWOW64_CONTEXT Wow64Context = (PWOW64_CONTEXT)ThreadInformation;
+        if(((ULONG_PTR)Wow64Context & (TYPE_ALIGNMENT(WOW64_CONTEXT) - 1)) != 0)
+            return Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
+
         ULONG OriginalContextFlags = 0;
-        bool ContextFlagsModified = false;
+        __try
+        {
+            ProbeForRead(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+            OriginalContextFlags = Wow64Context->ContextFlags;
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            return Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
+        }
+
+        if((OriginalContextFlags & 0x10) == 0)
+            return Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
 
         Log("[TITANHIDE] NtSetContextThread by %d\r\n", pid);
 
+        // Copy into a temporary user-mode RW buffer so PAGE_READONLY input
+        // buffers cannot bypass CONTEXT_DEBUG_REGISTERS stripping.
+        PVOID UserContext = nullptr;
+        SIZE_T RegionSize = sizeof(WOW64_CONTEXT);
+        if(NT_SUCCESS(ZwAllocateVirtualMemory(
+                          NtCurrentProcess(),
+                          &UserContext,
+                          0,
+                          &RegionSize,
+                          MEM_COMMIT | MEM_RESERVE,
+                          PAGE_READWRITE)))
+        {
+            NTSTATUS Status = STATUS_UNSUCCESSFUL;
+            bool Copied = false;
+            __try
+            {
+                ProbeForRead(Wow64Context, sizeof(WOW64_CONTEXT), 1);
+                RtlCopyMemory(UserContext, Wow64Context, sizeof(WOW64_CONTEXT));
+                ((PWOW64_CONTEXT)UserContext)->ContextFlags &= ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+                Copied = true;
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = GetExceptionCode();
+            }
+
+            if(Copied)
+                Status = Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, UserContext, ThreadInformationLength);
+
+            RegionSize = 0;
+            ZwFreeVirtualMemory(NtCurrentProcess(), &UserContext, &RegionSize, MEM_RELEASE);
+            return Status;
+        }
+
+        bool ContextFlagsModified = false;
         __try
         {
             ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
-            OriginalContextFlags = Wow64Context->ContextFlags;
-            Wow64Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+            Wow64Context->ContextFlags = OriginalContextFlags & ~0x10;
             ContextFlagsModified = true;
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
         {
-            NOTHING;
+            return STATUS_ACCESS_DENIED;
         }
 
         const NTSTATUS Status = Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
@@ -1578,31 +1626,35 @@ static NTSTATUS NTAPI HookNtGetContextThread(
     IN HANDLE ThreadHandle,
     IN OUT PCONTEXT Context)
 {
-    ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    ULONG targetPid = Misc::GetProcessIDFromThreadHandle(ThreadHandle);
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
+    ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     bool IsHidden = PreviousMode != KernelMode &&
+                    Context != nullptr &&
                     Hider::IsHidden(pid, HideNtGetContextThread) &&
-                    Hider::IsHidden(targetPid, HideNtGetContextThread);
+                    Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtGetContextThread);
     ULONG OriginalContextFlags = 0;
-    bool DebugRegistersRequested = false;
+    bool ContextFlagsModified = false;
     if(IsHidden)
     {
-        Log("[TITANHIDE] NtGetContextThread by %d\r\n", pid);
         __try
         {
-            ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
+            ProbeForRead(&Context->ContextFlags, sizeof(ULONG), 1);
             OriginalContextFlags = Context->ContextFlags;
-            Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
-            DebugRegistersRequested = Context->ContextFlags != OriginalContextFlags;
+            if((OriginalContextFlags & 0x10) != 0)
+            {
+                Log("[TITANHIDE] NtGetContextThread by %d\r\n", pid);
+                ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
+                Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+                ContextFlagsModified = true;
+            }
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
         {
-            IsHidden = false;
+            ContextFlagsModified = false;
         }
     }
     NTSTATUS ret = Undocumented::NtGetContextThread(ThreadHandle, Context);
-    if(IsHidden)
+    if(ContextFlagsModified)
     {
         __try
         {
@@ -1610,7 +1662,10 @@ static NTSTATUS NTAPI HookNtGetContextThread(
             Context->ContextFlags = OriginalContextFlags;
 
             // Failed queries must leave the caller's output untouched.
-            if(NT_SUCCESS(ret) && DebugRegistersRequested)
+            // Native x64 NtGetContextThread(CONTEXT_DEBUG_REGISTERS) writes
+            // Dr0..Dr3, Dr6, Dr7, and LastBranch/LastException RIP fields
+            // while leaving DebugControl untouched.
+            if(NT_SUCCESS(ret))
             {
                 Context->Dr0 = 0;
                 Context->Dr1 = 0;
@@ -1639,26 +1694,83 @@ static NTSTATUS NTAPI HookNtSetContextThread(
 {
     ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
-    bool IsHidden = PreviousMode != KernelMode && Hider::IsHidden(pid, HideNtSetContextThread);
-    ULONG OriginalContextFlags = 0;
-    if(IsHidden)
+    if(PreviousMode == KernelMode ||
+            Context == nullptr ||
+            !Hider::IsHidden(pid, HideNtSetContextThread))
     {
-        //http://lifeinhex.com/dont-touch-this-writing-good-drivers-is-really-hard
-        //http://lifeinhex.com/when-software-is-good-enough
-        Log("[TITANHIDE] NtSetContextThread by %d\r\n", pid);
+        return Undocumented::NtSetContextThread(ThreadHandle, Context);
+    }
+
+    if(((ULONG_PTR)Context & (TYPE_ALIGNMENT(CONTEXT) - 1)) != 0)
+        return Undocumented::NtSetContextThread(ThreadHandle, Context);
+
+    ULONG OriginalContextFlags = 0;
+    __try
+    {
+        ProbeForRead(&Context->ContextFlags, sizeof(ULONG), 1);
+        OriginalContextFlags = Context->ContextFlags;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        return Undocumented::NtSetContextThread(ThreadHandle, Context);
+    }
+
+    if((OriginalContextFlags & 0x10) == 0)
+        return Undocumented::NtSetContextThread(ThreadHandle, Context);
+
+    //http://lifeinhex.com/dont-touch-this-writing-good-drivers-is-really-hard
+    //http://lifeinhex.com/when-software-is-good-enough
+    Log("[TITANHIDE] NtSetContextThread by %d\r\n", pid);
+
+    // Copy into a temporary user-mode RW buffer so PAGE_READONLY Context
+    // inputs cannot bypass stripping and user memory is never mutated in-place.
+    PVOID UserContext = nullptr;
+    SIZE_T RegionSize = sizeof(CONTEXT);
+    if(NT_SUCCESS(ZwAllocateVirtualMemory(
+                      NtCurrentProcess(),
+                      &UserContext,
+                      0,
+                      &RegionSize,
+                      MEM_COMMIT | MEM_RESERVE,
+                      PAGE_READWRITE)))
+    {
+        NTSTATUS Status = STATUS_UNSUCCESSFUL;
+        bool Copied = false;
         __try
         {
-            ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
-            OriginalContextFlags = Context->ContextFlags;
-            Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+            ProbeForRead(Context, sizeof(CONTEXT), 1);
+            RtlCopyMemory(UserContext, Context, sizeof(CONTEXT));
+            ((PCONTEXT)UserContext)->ContextFlags &= ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
+            Copied = true;
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
         {
-            IsHidden = false;
+            Status = GetExceptionCode();
         }
+
+        if(Copied)
+            Status = Undocumented::NtSetContextThread(ThreadHandle, (PCONTEXT)UserContext);
+
+        RegionSize = 0;
+        ZwFreeVirtualMemory(NtCurrentProcess(), &UserContext, &RegionSize, MEM_RELEASE);
+        return Status;
     }
+
+    bool ContextFlagsModified = false;
+    __try
+    {
+        ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
+        Context->ContextFlags = OriginalContextFlags & ~0x10;
+        ContextFlagsModified = true;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        // Fail closed rather than letting PAGE_READONLY clear hardware breakpoints.
+        return STATUS_ACCESS_DENIED;
+    }
+
     NTSTATUS ret = Undocumented::NtSetContextThread(ThreadHandle, Context);
-    if(IsHidden)
+    if(ContextFlagsModified)
     {
         __try
         {

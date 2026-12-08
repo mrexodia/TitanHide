@@ -455,33 +455,99 @@ bool CheckThreadHideFromDebuggerContract()
 bool CheckGetContextFailureContract()
 {
     typedef NTSTATUS(NTAPI * NT_GET_CONTEXT_THREAD)(HANDLE, PCONTEXT);
+    typedef NTSTATUS(NTAPI * NT_SET_CONTEXT_THREAD)(HANDLE, PCONTEXT);
     NT_GET_CONTEXT_THREAD NtGCT = (NT_GET_CONTEXT_THREAD)
             GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtGetContextThread");
-    if(NtGCT == nullptr)
+    NT_SET_CONTEXT_THREAD NtSCT = (NT_SET_CONTEXT_THREAD)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtSetContextThread");
+    if(NtGCT == nullptr || NtSCT == nullptr)
         return false;
 
+    bool Detected = false;
     HANDLE LimitedThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION,
                                       FALSE,
                                       GetCurrentThreadId());
-    if(LimitedThread == nullptr)
-        return false;
-
-    __declspec(align(16)) CONTEXT Context;
-    memset(&Context, 0xA5, sizeof(Context));
-    Context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    CONTEXT OriginalContext;
-    memcpy(&OriginalContext, &Context, sizeof(Context));
-
-    NTSTATUS Status = NtGCT(LimitedThread, &Context);
-    CloseHandle(LimitedThread);
-
-    const NTSTATUS StatusAccessDenied = (NTSTATUS)0xC0000022L;
-    if(Status != StatusAccessDenied || memcmp(&Context, &OriginalContext, sizeof(Context)) != 0)
+    if(LimitedThread != nullptr)
     {
-        printf("NtGetContextThread failure contract mismatch: %08X\n", Status);
-        return true;
+        __declspec(align(16)) CONTEXT Context;
+        memset(&Context, 0xA5, sizeof(Context));
+        Context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        CONTEXT OriginalContext;
+        memcpy(&OriginalContext, &Context, sizeof(Context));
+
+        NTSTATUS Status = NtGCT(LimitedThread, &Context);
+        CloseHandle(LimitedThread);
+
+        const NTSTATUS StatusAccessDenied = (NTSTATUS)0xC0000022L;
+        if(Status != StatusAccessDenied || memcmp(&Context, &OriginalContext, sizeof(Context)) != 0)
+        {
+            printf("NtGetContextThread failure contract mismatch: %08X\n", Status);
+            Detected = true;
+        }
     }
-    return false;
+
+    // Native x64 NtGetContextThread(CONTEXT_DEBUG_REGISTERS) writes Dr0..Dr3,
+    // Dr6, Dr7, and LastBranch/LastException RIP fields while leaving
+    // DebugControl untouched.
+    {
+        __declspec(align(16)) CONTEXT Context;
+        memset(&Context, 0xA5, sizeof(Context));
+        Context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        NTSTATUS Status = NtGCT(GetCurrentThread(), &Context);
+        if(!NT_SUCCESS(Status) ||
+                Context.Dr0 != 0 || Context.Dr1 != 0 || Context.Dr2 != 0 ||
+                Context.Dr3 != 0 || Context.Dr6 != 0 || Context.Dr7 != 0)
+        {
+            printf("NtGetContextThread debug register contract mismatch: %08X\n", Status);
+            Detected = true;
+        }
+#ifdef _WIN64
+        const DWORD64 Sentinel64 = 0xA5A5A5A5A5A5A5A5ULL;
+        if(Context.DebugControl != Sentinel64 ||
+                Context.LastBranchToRip != 0 ||
+                Context.LastBranchFromRip != 0 ||
+                Context.LastExceptionToRip != 0 ||
+                Context.LastExceptionFromRip != 0)
+        {
+            printf("NtGetContextThread LBR/DebugControl contract mismatch\n");
+            Detected = true;
+        }
+#endif
+    }
+
+    // NtSetContextThread accepts a read-only CONTEXT input buffer. A hook must
+    // strip CONTEXT_DEBUG_REGISTERS without faulting on PAGE_READONLY memory
+    // and preserve native alignment errors.
+    unsigned char* Page = (unsigned char*)VirtualAlloc(
+                              nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if(Page != nullptr)
+    {
+        CONTEXT* ReadOnlyContext = (CONTEXT*)Page;
+        memset(ReadOnlyContext, 0, sizeof(CONTEXT));
+        ReadOnlyContext->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        DWORD OldProtect = 0;
+        if(VirtualProtect(Page, 4096, PAGE_READONLY, &OldProtect))
+        {
+            NTSTATUS Status = NtSCT(GetCurrentThread(), ReadOnlyContext);
+            if(!NT_SUCCESS(Status))
+            {
+                printf("NtSetContextThread PAGE_READONLY contract mismatch: %08X\n", Status);
+                Detected = true;
+            }
+
+            // Misaligned CONTEXT pointer must return STATUS_DATATYPE_MISALIGNMENT.
+            const NTSTATUS StatusDatatypeMisalignment = (NTSTATUS)0x80000002L;
+            Status = NtSCT(GetCurrentThread(), (PCONTEXT)(Page + 1));
+            if(Status != StatusDatatypeMisalignment)
+            {
+                printf("NtSetContextThread misalignment contract mismatch: %08X\n", Status);
+                Detected = true;
+            }
+        }
+        VirtualFree(Page, 0, MEM_RELEASE);
+    }
+
+    return Detected;
 }
 
 bool CheckProcessDebugFlagsContract()
@@ -1504,15 +1570,15 @@ int main(int argc, char* argv[])
         const bool ProcessDebugObject = CheckProcessDebugObjectHandle();
         const bool ProcessDebugFlags = CheckProcessDebugFlagsContract();
         const bool ThreadHide = CheckThreadHideFromDebuggerContract();
-        const bool GetContextFailure = CheckGetContextFailureContract();
+        const bool ContextContracts = CheckGetContextFailureContract();
         const bool ObjectTypesOverlap = CheckObjectTypesInformationOverlapContract();
         const bool SystemHandleDebugObj = CheckSystemHandleDebugObjectContract();
         const bool HandleTracingClose = CheckHandleTracingAndCloseContract();
         const bool SystemKernelDbg = CheckSystemKernelDebuggerContracts();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d\n",
-               ProcessDebugObject, ProcessDebugFlags, ThreadHide, GetContextFailure,
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d\n",
+               ProcessDebugObject, ProcessDebugFlags, ThreadHide, ContextContracts,
                ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg);
-        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || GetContextFailure ||
+        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || ContextContracts ||
                ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg
                ? 1 : 0;
     }
@@ -1542,7 +1608,8 @@ int main(int argc, char* argv[])
             printf("SystemDebugControl: %d\n", CheckSystemDebugControl());
         printf("CheckNtClose: %d\n", CheckNtClose());
         printf("HandleTracingAndClose: %d\n", CheckHandleTracingAndCloseContract());
-        //printf("ThreadHideFromDebugger: %d\n", HideFromDebugger());
+        printf("ContextContracts: %d\n", CheckGetContextFailureContract());
+        printf("ThreadHideContract: %d\n", CheckThreadHideFromDebuggerContract());
         puts("");
         if(argc > 1)
             break;
