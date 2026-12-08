@@ -739,6 +739,289 @@ typedef struct _TEST_OBJECT_ATTRIBUTES
     PVOID SecurityQualityOfService;
 } TEST_OBJECT_ATTRIBUTES, *PTEST_OBJECT_ATTRIBUTES;
 
+bool CheckSystemHandleDebugObjectContract()
+{
+    typedef NTSTATUS(NTAPI * pNtCreateDebugObject)(PHANDLE, ULONG, PTEST_OBJECT_ATTRIBUTES, ULONG);
+    typedef NTSTATUS(NTAPI * pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS(NTAPI * pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+
+    pNtCreateDebugObject NtCDO = (pNtCreateDebugObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtCreateDebugObject");
+    pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQuerySystemInformation");
+    pNtQueryObject NtQO = (pNtQueryObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQueryObject");
+    if(NtCDO == nullptr || NtQSI == nullptr || NtQO == nullptr)
+        return false;
+
+    struct TEST_SYSTEM_HANDLE_ENTRY
+    {
+        USHORT UniqueProcessId;
+        USHORT CreatorBackTraceIndex;
+        UCHAR ObjectTypeIndex;
+        UCHAR HandleAttributes;
+        USHORT HandleValue;
+        PVOID Object;
+        ULONG GrantedAccess;
+    };
+    struct TEST_SYSTEM_HANDLE_INFO
+    {
+        ULONG NumberOfHandles;
+        TEST_SYSTEM_HANDLE_ENTRY Handles[1];
+    };
+    struct TEST_SYSTEM_HANDLE_ENTRY_EX
+    {
+        PVOID Object;
+        ULONG_PTR UniqueProcessId;
+        ULONG_PTR HandleValue;
+        ULONG GrantedAccess;
+        USHORT CreatorBackTraceIndex;
+        USHORT ObjectTypeIndex;
+        ULONG HandleAttributes;
+        ULONG Reserved;
+    };
+    struct TEST_SYSTEM_HANDLE_INFO_EX
+    {
+        ULONG_PTR NumberOfHandles;
+        ULONG_PTR Reserved;
+        TEST_SYSTEM_HANDLE_ENTRY_EX Handles[1];
+    };
+
+    auto QueryHandleSnapshot = [&](ULONG InfoClass, ULONG* OutReturnLength) -> PVOID
+    {
+        ULONG Size = 64 * 1024;
+        for(ULONG Attempt = 0; Attempt < 12; Attempt++)
+        {
+            PVOID Buffer = HeapAlloc(GetProcessHeap(), 0, Size);
+            if(Buffer == nullptr)
+                return nullptr;
+            ULONG RetLen = 0;
+            NTSTATUS St = NtQSI(InfoClass, Buffer, Size, &RetLen);
+            if(St == (NTSTATUS)0xC0000004L)
+            {
+                HeapFree(GetProcessHeap(), 0, Buffer);
+                Size = RetLen > Size ? RetLen + (64 * 1024) : Size * 2;
+                if(Size > 64 * 1024 * 1024)
+                    return nullptr;
+                continue;
+            }
+            if(!NT_SUCCESS(St))
+            {
+                HeapFree(GetProcessHeap(), 0, Buffer);
+                return nullptr;
+            }
+            *OutReturnLength = RetLen;
+            return Buffer;
+        }
+        return nullptr;
+    };
+
+    // Learn DebugObject's ObjectTypeIndex using a temporary owned handle.
+    TEST_OBJECT_ATTRIBUTES ObjAttr = { sizeof(TEST_OBJECT_ATTRIBUTES) };
+    HANDLE TempDebugObj = nullptr;
+    NTSTATUS Status = NtCDO(&TempDebugObj, 0x000F000F, &ObjAttr, 0);
+    if(!NT_SUCCESS(Status) || TempDebugObj == nullptr)
+        return false;
+
+    bool Detected = false;
+    USHORT DebugObjectTypeIndex = 0xFFFF;
+    ULONG RetLenEx = 0;
+    TEST_SYSTEM_HANDLE_INFO_EX* OwnedEx =
+        (TEST_SYSTEM_HANDLE_INFO_EX*)QueryHandleSnapshot(64, &RetLenEx);
+    if(OwnedEx == nullptr)
+    {
+        CloseHandle(TempDebugObj);
+        return false;
+    }
+
+    const ULONG_PTR SelfPid = (ULONG_PTR)GetCurrentProcessId();
+    ULONG OwnedCountEx = 0;
+    for(ULONG_PTR i = 0; i < OwnedEx->NumberOfHandles; i++)
+    {
+        if(OwnedEx->Handles[i].UniqueProcessId == SelfPid &&
+                OwnedEx->Handles[i].HandleValue == (ULONG_PTR)TempDebugObj)
+        {
+            DebugObjectTypeIndex = OwnedEx->Handles[i].ObjectTypeIndex;
+            OwnedCountEx++;
+        }
+    }
+    const SIZE_T ExpectedOwnedLen =
+        FIELD_OFFSET(TEST_SYSTEM_HANDLE_INFO_EX, Handles) +
+        (SIZE_T)OwnedEx->NumberOfHandles * sizeof(TEST_SYSTEM_HANDLE_ENTRY_EX);
+    if(ExpectedOwnedLen != RetLenEx || DebugObjectTypeIndex == 0xFFFF || OwnedCountEx == 0)
+    {
+        printf("SystemExtendedHandleInformation owned DebugObject mismatch: ret=%u exp=%zu idx=%u cnt=%u\n",
+               RetLenEx, ExpectedOwnedLen, DebugObjectTypeIndex, OwnedCountEx);
+        Detected = true;
+    }
+    HeapFree(GetProcessHeap(), 0, OwnedEx);
+    CloseHandle(TempDebugObj);
+
+    if(DebugObjectTypeIndex == 0xFFFF)
+        return Detected;
+
+    // Cross-check SystemExtendedHandleInformation (64), SystemHandleInformation (16),
+    // and ObjectTypesInformation: ReturnLength must match entry counts and
+    // DebugObject handle counts must agree (WubbabooMark SkCheckHandles check).
+    RetLenEx = 0;
+    TEST_SYSTEM_HANDLE_INFO_EX* InfoEx =
+        (TEST_SYSTEM_HANDLE_INFO_EX*)QueryHandleSnapshot(64, &RetLenEx);
+    ULONG CountEx = 0;
+    if(InfoEx != nullptr)
+    {
+        const SIZE_T ExpectedLen =
+            FIELD_OFFSET(TEST_SYSTEM_HANDLE_INFO_EX, Handles) +
+            (SIZE_T)InfoEx->NumberOfHandles * sizeof(TEST_SYSTEM_HANDLE_ENTRY_EX);
+        if(ExpectedLen != RetLenEx)
+        {
+            printf("SystemExtendedHandleInformation ReturnLength mismatch: ret=%u exp=%zu\n",
+                   RetLenEx, ExpectedLen);
+            Detected = true;
+        }
+        for(ULONG_PTR i = 0; i < InfoEx->NumberOfHandles; i++)
+        {
+            if(InfoEx->Handles[i].ObjectTypeIndex == DebugObjectTypeIndex)
+                CountEx++;
+        }
+        HeapFree(GetProcessHeap(), 0, InfoEx);
+    }
+    else
+    {
+        printf("SystemExtendedHandleInformation query failed\n");
+        Detected = true;
+    }
+
+    ULONG RetLen16 = 0;
+    TEST_SYSTEM_HANDLE_INFO* Info16 =
+        (TEST_SYSTEM_HANDLE_INFO*)QueryHandleSnapshot(16, &RetLen16);
+    ULONG Count16 = 0;
+    if(Info16 != nullptr)
+    {
+        const SIZE_T ExpectedLen =
+            FIELD_OFFSET(TEST_SYSTEM_HANDLE_INFO, Handles) +
+            (SIZE_T)Info16->NumberOfHandles * sizeof(TEST_SYSTEM_HANDLE_ENTRY);
+        if(ExpectedLen != RetLen16)
+        {
+            printf("SystemHandleInformation ReturnLength mismatch: ret=%u exp=%zu\n",
+                   RetLen16, ExpectedLen);
+            Detected = true;
+        }
+        for(ULONG i = 0; i < Info16->NumberOfHandles; i++)
+        {
+            if(Info16->Handles[i].ObjectTypeIndex == (UCHAR)DebugObjectTypeIndex)
+                Count16++;
+        }
+        HeapFree(GetProcessHeap(), 0, Info16);
+    }
+    else
+    {
+        printf("SystemHandleInformation query failed\n");
+        Detected = true;
+    }
+
+    ULONG TypesSize = 0;
+    Status = NtQO(nullptr, ObjectTypesInformation, nullptr, 0, &TypesSize);
+    if(Status == (NTSTATUS)0xC0000004L && TypesSize != 0)
+    {
+        const ULONG AllocSize = TypesSize + 0x10000;
+        OBJECT_ALL_INFORMATION* All =
+            (OBJECT_ALL_INFORMATION*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, AllocSize);
+        if(All != nullptr)
+        {
+            ULONG ActualTypesSize = 0;
+            if(NT_SUCCESS(NtQO(nullptr, ObjectTypesInformation, All, AllocSize, &ActualTypesSize)))
+            {
+                unsigned char* Location = (unsigned char*)All->ObjectTypeInformation;
+                const wchar_t DebugObjName[] = L"DebugObject";
+                const USHORT DebugObjLen = sizeof(DebugObjName) - sizeof(wchar_t);
+                for(ULONG i = 0; i < All->NumberOfObjects; i++)
+                {
+                    OBJECT_TYPE_INFORMATION* Type = (OBJECT_TYPE_INFORMATION*)Location;
+                    if(Type->TypeName.Length == DebugObjLen &&
+                            memcmp(Type->TypeName.Buffer, DebugObjName, DebugObjLen) == 0)
+                    {
+                        if(Type->TotalNumberOfHandles != CountEx ||
+                                Type->TotalNumberOfHandles != Count16)
+                        {
+                            printf("DebugObject handle count mismatch: ObjectTypes=%u HandleEx=%u Handle16=%u\n",
+                                   Type->TotalNumberOfHandles, CountEx, Count16);
+                            Detected = true;
+                        }
+                        break;
+                    }
+                    Location = (unsigned char*)Type->TypeName.Buffer + Type->TypeName.MaximumLength;
+                    Location = (unsigned char*)(((ULONG_PTR)Location + sizeof(void*) - 1) &
+                                                -(LONG_PTR)sizeof(void*));
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, All);
+        }
+    }
+
+    return Detected;
+}
+
+bool CheckSystemKernelDebuggerContracts()
+{
+    typedef NTSTATUS(NTAPI * pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+    pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQuerySystemInformation");
+    if(NtQSI == nullptr)
+        return false;
+
+    const NTSTATUS StatusInvalidInfoClass = (NTSTATUS)0xC0000003L;
+    bool Detected = false;
+    ULONG RetLen = 0;
+
+    // SystemKernelDebuggerInformation (35)
+    struct
+    {
+        BOOLEAN DebuggerEnabled;
+        BOOLEAN DebuggerNotPresent;
+    } Info35 = {};
+    NTSTATUS Status = NtQSI(35, &Info35, sizeof(Info35), &RetLen);
+    if(NT_SUCCESS(Status) && (Info35.DebuggerEnabled || !Info35.DebuggerNotPresent))
+    {
+        printf("SystemKernelDebuggerInformation detected: enabled=%u notPresent=%u\n",
+               Info35.DebuggerEnabled, Info35.DebuggerNotPresent);
+        Detected = true;
+    }
+
+    // SystemKernelDebuggerInformationEx (149, Win8.1+)
+    struct
+    {
+        BOOLEAN DebuggerAllowed;
+        BOOLEAN DebuggerEnabled;
+        BOOLEAN DebuggerPresent;
+    } Info149 = {};
+    Status = NtQSI(149, &Info149, sizeof(Info149), &RetLen);
+    if(NT_SUCCESS(Status) && (Info149.DebuggerAllowed || Info149.DebuggerEnabled || Info149.DebuggerPresent))
+    {
+        printf("SystemKernelDebuggerInformationEx detected: allowed=%u enabled=%u present=%u\n",
+               Info149.DebuggerAllowed, Info149.DebuggerEnabled, Info149.DebuggerPresent);
+        Detected = true;
+    }
+
+    // SystemKernelDebuggerFlags (163, Win10+)
+    UCHAR Flags163 = 0;
+    Status = NtQSI(163, &Flags163, sizeof(Flags163), &RetLen);
+    if(Status != StatusInvalidInfoClass && NT_SUCCESS(Status) && Flags163 != 0)
+    {
+        printf("SystemKernelDebuggerFlags detected: flags=0x%02X\n", Flags163);
+        Detected = true;
+    }
+
+    // SystemKernelDebuggingAllowed (186, Win10+, Length=0)
+    Status = NtQSI(186, nullptr, 0, &RetLen);
+    if(Status != StatusInvalidInfoClass && NT_SUCCESS(Status))
+    {
+        printf("SystemKernelDebuggingAllowed detected: status=%08X\n", Status);
+        Detected = true;
+    }
+
+    return Detected;
+}
+
 bool CheckObjectTypeInformation()
 {
     typedef NTSTATUS(NTAPI * pNtCreateDebugObject)(PHANDLE, ULONG, PTEST_OBJECT_ATTRIBUTES, ULONG);
@@ -1223,10 +1506,15 @@ int main(int argc, char* argv[])
         const bool ThreadHide = CheckThreadHideFromDebuggerContract();
         const bool GetContextFailure = CheckGetContextFailureContract();
         const bool ObjectTypesOverlap = CheckObjectTypesInformationOverlapContract();
+        const bool SystemHandleDebugObj = CheckSystemHandleDebugObjectContract();
         const bool HandleTracingClose = CheckHandleTracingAndCloseContract();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d HandleTracing=%d\n",
-               ProcessDebugObject, ProcessDebugFlags, ThreadHide, GetContextFailure, ObjectTypesOverlap, HandleTracingClose);
-        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || GetContextFailure || ObjectTypesOverlap || HandleTracingClose ? 1 : 0;
+        const bool SystemKernelDbg = CheckSystemKernelDebuggerContracts();
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d\n",
+               ProcessDebugObject, ProcessDebugFlags, ThreadHide, GetContextFailure,
+               ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg);
+        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || GetContextFailure ||
+               ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg
+               ? 1 : 0;
     }
 
     char title[256] = "";
@@ -1246,7 +1534,10 @@ int main(int argc, char* argv[])
         printf("ProcessDebugObjectHandle: %d\n", CheckProcessDebugObjectHandle());
         printf("NtQueryObject: %d\n", CheckObjectList());
         printf("NtQueryObjectType: %d\n", CheckObjectTypeInformation());
+        printf("ObjectTypesOverlap: %d\n", CheckObjectTypesInformationOverlapContract());
+        printf("SystemHandleDebugObject: %d\n", CheckSystemHandleDebugObjectContract());
         printf("CheckSystemDebugger: %d\n", CheckSystemDebugger());
+        printf("SystemKernelDebuggerContracts: %d\n", CheckSystemKernelDebuggerContracts());
         if(!IsWow64)  // This syscall is not implemented in wow64.dll
             printf("SystemDebugControl: %d\n", CheckSystemDebugControl());
         printf("CheckNtClose: %d\n", CheckNtClose());

@@ -848,6 +848,116 @@ static NTSTATUS NTAPI HookNtDuplicateObject(
     return Undocumented::NtDuplicateObject(SourceProcessHandle, SourceHandle, TargetProcessHandle, TargetHandle, DesiredAccess, HandleAttributes, Options);
 }
 
+struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_LOCAL
+{
+    USHORT UniqueProcessId;
+    USHORT CreatorBackTraceIndex;
+    UCHAR ObjectTypeIndex;
+    UCHAR HandleAttributes;
+    USHORT HandleValue;
+    PVOID Object;
+    ULONG GrantedAccess;
+};
+
+struct SYSTEM_HANDLE_INFORMATION_LOCAL
+{
+    ULONG NumberOfHandles;
+    SYSTEM_HANDLE_TABLE_ENTRY_INFO_LOCAL Handles[1];
+};
+
+struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_LOCAL
+{
+    PVOID Object;
+    ULONG_PTR UniqueProcessId;
+    ULONG_PTR HandleValue;
+    ULONG GrantedAccess;
+    USHORT CreatorBackTraceIndex;
+    USHORT ObjectTypeIndex;
+    ULONG HandleAttributes;
+    ULONG Reserved;
+};
+
+struct SYSTEM_HANDLE_INFORMATION_EX_LOCAL
+{
+    ULONG_PTR NumberOfHandles;
+    ULONG_PTR Reserved;
+    SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_LOCAL Handles[1];
+};
+
+template<typename InfoType, typename EntryType, typename CountType>
+static NTSTATUS FilterDebugObjectHandles(
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength,
+    PVOID DebugPort)
+{
+    __try
+    {
+        const SIZE_T HeaderSize = FIELD_OFFSET(InfoType, Handles);
+        if(SystemInformationLength < HeaderSize)
+            return STATUS_SUCCESS;
+
+        ULONG TempReturnLength = 0;
+        if(ARGUMENT_PRESENT(ReturnLength))
+        {
+            ProbeForRead(ReturnLength, sizeof(ULONG), 1);
+            TempReturnLength = *ReturnLength;
+        }
+
+        InfoType* HandleInfo = (InfoType*)SystemInformation;
+        const SIZE_T MaximumEntries =
+            (SystemInformationLength - HeaderSize) / sizeof(EntryType);
+
+        CountType NumberOfHandles = 0;
+        if(!RangesOverlap(&HandleInfo->NumberOfHandles,
+                          sizeof(HandleInfo->NumberOfHandles),
+                          ReturnLength,
+                          sizeof(ULONG)))
+        {
+            ProbeForRead(&HandleInfo->NumberOfHandles, sizeof(HandleInfo->NumberOfHandles), 1);
+            NumberOfHandles = HandleInfo->NumberOfHandles;
+        }
+        else if(ARGUMENT_PRESENT(ReturnLength) &&
+                TempReturnLength >= HeaderSize &&
+                TempReturnLength <= SystemInformationLength)
+        {
+            NumberOfHandles = (CountType)((TempReturnLength - HeaderSize) / sizeof(EntryType));
+        }
+
+        if((SIZE_T)NumberOfHandles > MaximumEntries)
+            return STATUS_SUCCESS;
+
+        CountType WriteIndex = 0;
+        for(CountType ReadIndex = 0; ReadIndex < NumberOfHandles; ReadIndex++)
+        {
+            const EntryType Entry = HandleInfo->Handles[ReadIndex];
+            if(Entry.Object == DebugPort)
+                continue;
+            if(WriteIndex != ReadIndex)
+                HandleInfo->Handles[WriteIndex] = Entry;
+            WriteIndex++;
+        }
+
+        if(WriteIndex != NumberOfHandles)
+        {
+            RtlZeroMemory(
+                &HandleInfo->Handles[WriteIndex],
+                (SIZE_T)(NumberOfHandles - WriteIndex) * sizeof(EntryType));
+            HandleInfo->NumberOfHandles = WriteIndex;
+            if(ARGUMENT_PRESENT(ReturnLength))
+            {
+                ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+                *ReturnLength = (ULONG)(HeaderSize + (SIZE_T)WriteIndex * sizeof(EntryType));
+            }
+        }
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS NTAPI HookNtQuerySystemInformation(
     IN SYSTEM_INFORMATION_CLASS SystemInformationClass,
     OUT PVOID SystemInformation,
@@ -862,11 +972,69 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
                    ReturnLength);
 
     NTSTATUS ret = Undocumented::NtQuerySystemInformation(SystemInformationClass, SystemInformation, SystemInformationLength, ReturnLength);
-    if(NT_SUCCESS(ret) && SystemInformation)
+    if(NT_SUCCESS(ret))
     {
-        ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+        const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+        if(SystemInformationClass == SystemKernelDebuggingAllowed)
+        {
+            if(Hider::IsHidden(pid, HideSystemDebuggerInformation))
+            {
+                Log("[TITANHIDE] SystemKernelDebuggingAllowed by %d\r\n", pid);
+                // Native status on Windows 10/11 when kernel debugging is not allowed.
+                return (NTSTATUS)0xC0430002L;
+            }
+            return ret;
+        }
+
+        if(!SystemInformation)
+            return ret;
+
         switch (SystemInformationClass)
         {
+        case SystemHandleInformation:
+        {
+            if(Hider::IsHidden(pid, HideDebugObject))
+            {
+                PVOID DebugPort = PsGetProcessDebugPort(PsGetCurrentProcess());
+                if(DebugPort != nullptr)
+                {
+                    const NTSTATUS FilterStatus =
+                        FilterDebugObjectHandles<
+                            SYSTEM_HANDLE_INFORMATION_LOCAL,
+                            SYSTEM_HANDLE_TABLE_ENTRY_INFO_LOCAL,
+                            ULONG>(
+                            SystemInformation,
+                            SystemInformationLength,
+                            ReturnLength,
+                            DebugPort);
+                    if(!NT_SUCCESS(FilterStatus))
+                        ret = FilterStatus;
+                }
+            }
+            break;
+        }
+        case SystemExtendedHandleInformation:
+        {
+            if(Hider::IsHidden(pid, HideDebugObject))
+            {
+                PVOID DebugPort = PsGetProcessDebugPort(PsGetCurrentProcess());
+                if(DebugPort != nullptr)
+                {
+                    const NTSTATUS FilterStatus =
+                        FilterDebugObjectHandles<
+                            SYSTEM_HANDLE_INFORMATION_EX_LOCAL,
+                            SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_LOCAL,
+                            ULONG_PTR>(
+                            SystemInformation,
+                            SystemInformationLength,
+                            ReturnLength,
+                            DebugPort);
+                    if(!NT_SUCCESS(FilterStatus))
+                        ret = FilterStatus;
+                }
+            }
+            break;
+        }
         case SystemKernelDebuggerInformation:
         {
             if (Hider::IsHidden(pid, HideSystemDebuggerInformation))
@@ -923,6 +1091,28 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
             }
             break;
         }
+        case SystemKernelDebuggerFlags:
+        {
+            if(SystemInformationLength >= sizeof(UCHAR) &&
+                    Hider::IsHidden(pid, HideSystemDebuggerInformation))
+            {
+                Log("[TITANHIDE] SystemKernelDebuggerFlags by %d\r\n", pid);
+                __try
+                {
+                    BACKUP_RETURNLENGTH();
+
+                    ProbeForWrite(SystemInformation, sizeof(UCHAR), 1);
+                    *(PUCHAR)SystemInformation = 0;
+
+                    RESTORE_RETURNLENGTH();
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    ret = GetExceptionCode();
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -934,25 +1124,6 @@ struct DEBUG_OBJECT_CONTRIBUTION
 {
     ULONG Objects;
     ULONG Handles;
-};
-
-struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_LOCAL
-{
-    PVOID Object;
-    ULONG_PTR UniqueProcessId;
-    ULONG_PTR HandleValue;
-    ULONG GrantedAccess;
-    USHORT CreatorBackTraceIndex;
-    USHORT ObjectTypeIndex;
-    ULONG HandleAttributes;
-    ULONG Reserved;
-};
-
-struct SYSTEM_HANDLE_INFORMATION_EX_LOCAL
-{
-    ULONG_PTR NumberOfHandles;
-    ULONG_PTR Reserved;
-    SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_LOCAL Handles[1];
 };
 
 static bool QueryDebugObjectContribution(DEBUG_OBJECT_CONTRIBUTION* Contribution)
