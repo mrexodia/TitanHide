@@ -23,9 +23,12 @@ jobs:
         msbuild.exe ${{ github.event.repository.name }}.sln /m /verbosity:minimal "/t:TitanHideGUI:Rebuild;TitanHideTest:Rebuild;TitanHide_x64dbg:Rebuild;TitanHide_OllyDbg:Rebuild;TitanHide_TitanEngine:Rebuild" /p:Configuration=Release /p:Platform=Win32
 
     - name: Verify native anti-debug contracts
+      shell: pwsh
       run: |
         .\Release\TitanHideTest.exe --native-contracts
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         .\x64\Release\TitanHideTest.exe --native-contracts
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     - name: Install Visual Studio 2019 Build Tools
       shell: pwsh
