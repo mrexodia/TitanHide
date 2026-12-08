@@ -29,10 +29,21 @@ struct VIRTUAL_THREAD_HIDE_ENTRY
 // Retain thread identity so an exited thread queried through an open handle
 // keeps its virtual state. Entries are released on unhide/unload and bounded.
 #define MAX_VIRTUAL_THREAD_HIDE_ENTRIES 4096
+struct PENDING_THREAD_HIDE_ENTRY
+{
+    PETHREAD CreatorThread;
+    HANDLE TargetProcessId;
+    PETHREAD CreatedThread;
+};
+
+#define MAX_PENDING_THREAD_HIDE_ENTRIES 64
+static PENDING_THREAD_HIDE_ENTRY gPendingThreadHideEntries[MAX_PENDING_THREAD_HIDE_ENTRIES];
+static ULONG gPendingThreadHideCount = 0;
 static VIRTUAL_THREAD_HIDE_ENTRY gVirtualThreadHideEntries[MAX_VIRTUAL_THREAD_HIDE_ENTRIES];
 static ULONG gVirtualThreadHideEntryCount = 0;
 static KSPIN_LOCK gVirtualThreadHideLock;
 static bool gProcessNotifyRegistered = false;
+static bool gThreadNotifyRegistered = false;
 
 //https://forum.tuts4you.com/topic/40011-debugme-vmprotect-312-build-886-anti-debug-method-improved/#comment-192824
 //https://github.com/x64dbg/ScyllaHide/issues/47
@@ -300,6 +311,94 @@ static void RemoveVirtualThreadHide(PETHREAD Thread)
     KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
     if(RemovedThread != nullptr)
         ObDereferenceObject(RemovedThread);
+}
+
+static bool PushPendingThreadHide(PETHREAD CreatorThread, HANDLE TargetProcessId)
+{
+    bool Pushed = false;
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualThreadHideLock, &Irql);
+    if(gPendingThreadHideCount < MAX_PENDING_THREAD_HIDE_ENTRIES)
+    {
+        PENDING_THREAD_HIDE_ENTRY& Entry = gPendingThreadHideEntries[gPendingThreadHideCount++];
+        Entry.CreatorThread = CreatorThread;
+        Entry.TargetProcessId = TargetProcessId;
+        Entry.CreatedThread = nullptr;
+        Pushed = true;
+    }
+    KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
+    return Pushed;
+}
+
+static void PopPendingThreadHide(
+    PETHREAD CreatorThread,
+    HANDLE TargetProcessId,
+    PETHREAD* CreatedThread)
+{
+    *CreatedThread = nullptr;
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualThreadHideLock, &Irql);
+    for(ULONG i = 0; i < gPendingThreadHideCount; i++)
+    {
+        if(gPendingThreadHideEntries[i].CreatorThread == CreatorThread &&
+                gPendingThreadHideEntries[i].TargetProcessId == TargetProcessId)
+        {
+            *CreatedThread = gPendingThreadHideEntries[i].CreatedThread;
+            gPendingThreadHideEntries[i] =
+                gPendingThreadHideEntries[--gPendingThreadHideCount];
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
+}
+
+static VOID NTAPI ThreadNotifyCallback(
+    IN HANDLE ProcessId,
+    IN HANDLE ThreadId,
+    IN BOOLEAN Create)
+{
+    if(!Create || *(volatile ULONG*)&gPendingThreadHideCount == 0)
+        return;
+
+    const PETHREAD CreatorThread = PsGetCurrentThread();
+    bool Match = false;
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualThreadHideLock, &Irql);
+    for(ULONG i = 0; i < gPendingThreadHideCount; i++)
+    {
+        if(gPendingThreadHideEntries[i].CreatorThread == CreatorThread &&
+                gPendingThreadHideEntries[i].TargetProcessId == ProcessId &&
+                gPendingThreadHideEntries[i].CreatedThread == nullptr)
+        {
+            Match = true;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
+
+    if(!Match)
+        return;
+
+    PETHREAD NewThread = nullptr;
+    if(!NT_SUCCESS(PsLookupThreadByThreadId(ThreadId, &NewThread)))
+        return;
+
+    if(Hooks::RegisterVirtualThreadHide(NewThread))
+    {
+        KeAcquireSpinLock(&gVirtualThreadHideLock, &Irql);
+        for(ULONG i = 0; i < gPendingThreadHideCount; i++)
+        {
+            if(gPendingThreadHideEntries[i].CreatorThread == CreatorThread &&
+                    gPendingThreadHideEntries[i].TargetProcessId == ProcessId &&
+                    gPendingThreadHideEntries[i].CreatedThread == nullptr)
+            {
+                gPendingThreadHideEntries[i].CreatedThread = NewThread;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&gVirtualThreadHideLock, Irql);
+    }
+    ObDereferenceObject(NewThread);
 }
 
 static VOID NTAPI ProcessNotifyCallback(
@@ -1839,17 +1938,28 @@ static NTSTATUS NTAPI HookNtCreateThreadEx(
                    AttributeList);
 
     const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    ULONG targetPid = 0;
     const bool VirtualizeThreadHide =
         (CreateFlags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER) != 0 &&
         Hider::IsHidden(pid, HideThreadHideFromDebugger) &&
-        Hider::IsHidden(Misc::GetProcessIDFromProcessHandle(ProcessHandle), HideThreadHideFromDebugger);
+        Hider::IsHidden((targetPid = Misc::GetProcessIDFromProcessHandle(ProcessHandle)), HideThreadHideFromDebugger);
+    bool PendingRegistered = false;
     bool ForceSuspended = false;
     if(VirtualizeThreadHide)
     {
         CreateFlags &= ~THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER;
-        // Start suspended when we can resume the created handle so the thread
-        // cannot query its own hide state before registration completes.
-        if((CreateFlags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) == 0 &&
+        // Register virtual state inside the thread-create callback before
+        // PspInsertThread readies the thread, regardless of DesiredAccess.
+        if(gThreadNotifyRegistered)
+        {
+            PendingRegistered = PushPendingThreadHide(
+                                    PsGetCurrentThread(),
+                                    (HANDLE)(ULONG_PTR)targetPid);
+        }
+        // Fall back to create-suspended when thread-notify registration is
+        // unavailable and the caller's handle allows resuming.
+        if(!PendingRegistered &&
+                (CreateFlags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED) == 0 &&
                 (DesiredAccess & (THREAD_SUSPEND_RESUME | GENERIC_ALL)) != 0)
         {
             CreateFlags |= THREAD_CREATE_FLAGS_CREATE_SUSPENDED;
@@ -1870,8 +1980,27 @@ static NTSTATUS NTAPI HookNtCreateThreadEx(
                           StackSize,
                           MaximumStackSize,
                           AttributeList);
-    if(NT_SUCCESS(Status) && VirtualizeThreadHide)
+    if(PendingRegistered)
+    {
+        PETHREAD CreatedThread = nullptr;
+        PopPendingThreadHide(
+            PsGetCurrentThread(),
+            (HANDLE)(ULONG_PTR)targetPid,
+            &CreatedThread);
+        if(!NT_SUCCESS(Status))
+        {
+            if(CreatedThread != nullptr)
+                RemoveVirtualThreadHide(CreatedThread);
+        }
+        else if(CreatedThread == nullptr)
+        {
+            RegisterCreatedVirtualThreadHide(ThreadHandle, false);
+        }
+    }
+    else if(NT_SUCCESS(Status) && VirtualizeThreadHide)
+    {
         RegisterCreatedVirtualThreadHide(ThreadHandle, ForceSuspended);
+    }
     return Status;
 }
 
@@ -1880,8 +2009,10 @@ int Hooks::Initialize()
     InitializeDebugObjectTypeSignature();
     KeInitializeMutex(&gDebugPortMutex, 0);
     KeInitializeSpinLock(&gVirtualThreadHideLock);
+    gPendingThreadHideCount = 0;
     gVirtualThreadHideEntryCount = 0;
     gProcessNotifyRegistered = NT_SUCCESS(PsSetCreateProcessNotifyRoutine(ProcessNotifyCallback, FALSE));
+    gThreadNotifyRegistered = NT_SUCCESS(PsSetCreateThreadNotifyRoutine(ThreadNotifyCallback));
 
     int hook_count = 0;
     hNtQueryInformationProcess = SSDT::Hook("NtQueryInformationProcess", (void*)HookNtQueryInformationProcess);
@@ -1942,6 +2073,12 @@ void Hooks::Deinitialize()
     if((NtBuildNumber & 0xFFFF) >= 6000)
     {
         SSDT::Unhook(hNtCreateThreadEx, true);
+    }
+
+    if(gThreadNotifyRegistered)
+    {
+        PsRemoveCreateThreadNotifyRoutine(ThreadNotifyCallback);
+        gThreadNotifyRegistered = false;
     }
 
     if(gProcessNotifyRegistered)

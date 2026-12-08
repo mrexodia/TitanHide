@@ -419,35 +419,48 @@ bool CheckThreadHideFromDebuggerContract()
     CloseHandle(Thread);
 
     // A non-suspended thread created with the hide flag must observe its hidden
-    // state immediately on entry, without a startup race.
-    SELF_QUERY_HIDE_CONTEXT SelfQuery = {};
-    Thread = nullptr;
-    Status = NtCTE(&Thread,
-                   THREAD_ALL_ACCESS,
-                   nullptr,
-                   GetCurrentProcess(),
-                   (PVOID)SelfQueryHideThreadProc,
-                   &SelfQuery,
-                   ThreadCreateFlagsHideFromDebugger,
-                   0,
-                   0,
-                   0,
-                   nullptr);
-    if(!NT_SUCCESS(Status) || Thread == nullptr)
+    // state immediately on entry, regardless of the caller's handle access mask.
+    // WOW64's NtCreateThreadEx thunk internally suspends/resumes the new thread,
+    // so reduced masks without THREAD_SUSPEND_RESUME only apply on native OSes.
+    BOOL IsWow64 = FALSE;
+#ifndef _WIN64
+    IsWow64Process(GetCurrentProcess(), &IsWow64);
+#endif
+    const ACCESS_MASK RunningAccessMasks[] = { THREAD_ALL_ACCESS, SYNCHRONIZE };
+    const ULONG RunningAccessCount = IsWow64 ? 1 : ARRAYSIZE(RunningAccessMasks);
+    for(ULONG i = 0; i < RunningAccessCount; i++)
     {
-        printf("NtCreateThreadEx running hide-state setup failed: %08X\n", Status);
-        return true;
-    }
+        const ACCESS_MASK AccessMask = RunningAccessMasks[i];
+        SELF_QUERY_HIDE_CONTEXT SelfQuery = {};
+        Thread = nullptr;
+        Status = NtCTE(&Thread,
+                       AccessMask,
+                       nullptr,
+                       GetCurrentProcess(),
+                       (PVOID)SelfQueryHideThreadProc,
+                       &SelfQuery,
+                       ThreadCreateFlagsHideFromDebugger,
+                       0,
+                       0,
+                       0,
+                       nullptr);
+        if(!NT_SUCCESS(Status) || Thread == nullptr)
+        {
+            printf("NtCreateThreadEx running hide-state setup failed (access=%08X): %08X\n",
+                   AccessMask, Status);
+            return true;
+        }
 
-    WaitForSingleObject(Thread, INFINITE);
-    CloseHandle(Thread);
-    if(!NT_SUCCESS(SelfQuery.Status) ||
-            SelfQuery.Hidden != TRUE ||
-            SelfQuery.ReturnLength != sizeof(SelfQuery.Hidden))
-    {
-        printf("NtCreateThreadEx running hide-state mismatch: %08X, %u, %u\n",
-               SelfQuery.Status, SelfQuery.Hidden, SelfQuery.ReturnLength);
-        Detected = true;
+        WaitForSingleObject(Thread, INFINITE);
+        CloseHandle(Thread);
+        if(!NT_SUCCESS(SelfQuery.Status) ||
+                SelfQuery.Hidden != TRUE ||
+                SelfQuery.ReturnLength != sizeof(SelfQuery.Hidden))
+        {
+            printf("NtCreateThreadEx running hide-state mismatch (access=%08X): %08X, %u, %u\n",
+                   AccessMask, SelfQuery.Status, SelfQuery.Hidden, SelfQuery.ReturnLength);
+            Detected = true;
+        }
     }
     return Detected;
 }
