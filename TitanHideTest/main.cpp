@@ -1633,6 +1633,22 @@ bool CheckNtClose()
 
 int main(int argc, char* argv[])
 {
+    if(argc == 3 && strcmp(argv[1], "--check-device") == 0)
+    {
+        char DevicePath[256] = "";
+        sprintf_s(DevicePath, "\\\\.\\%s", argv[2]);
+        HANDLE hDevice = CreateFileA(DevicePath, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if(hDevice != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(hDevice);
+            printf("Device %s unexpectedly accessible\n", DevicePath);
+            return 1;
+        }
+        const DWORD LastError = GetLastError();
+        printf("Device %s blocked (GetLastError=%lu)\n", DevicePath, LastError);
+        return LastError == ERROR_FILE_NOT_FOUND ? 0 : 1;
+    }
+
     if(argc == 2 && strcmp(argv[1], "--native-contracts") == 0)
     {
         const bool ProcessDebugObject = CheckProcessDebugObjectHandle();

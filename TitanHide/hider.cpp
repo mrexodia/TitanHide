@@ -185,6 +185,18 @@ bool Hider::IsHidden(ULONG Pid, HIDE_TYPE Type)
     return Hidden;
 }
 
+bool Hider::IsProcessHidden(ULONG Pid)
+{
+    bool Hidden = false;
+    KIRQL Irql;
+    KeAcquireSpinLock(&HideEntriesLock, &Irql);
+    const int FoundEntry = EntryFind(Pid);
+    if(FoundEntry != -1)
+        Hidden = EntryGet(FoundEntry) != 0;
+    KeReleaseSpinLock(&HideEntriesLock, Irql);
+    return Hidden;
+}
+
 void Hider::SetDebugFlags(ULONG Pid, ULONG Flags)
 {
     KIRQL Irql;

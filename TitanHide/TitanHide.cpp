@@ -19,7 +19,22 @@ static void DriverUnload(IN PDRIVER_OBJECT DriverObject)
     NTDLL::Deinitialize();
 }
 
-static NTSTATUS DriverCreateClose(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
+static NTSTATUS DriverCreate(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    NTSTATUS Status = STATUS_SUCCESS;
+    if(Irp->RequestorMode != KernelMode &&
+            Hider::IsProcessHidden((ULONG)(ULONG_PTR)PsGetCurrentProcessId()))
+    {
+        Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+static NTSTATUS DriverClose(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -41,6 +56,15 @@ static NTSTATUS DriverWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     NTSTATUS RetStatus = STATUS_SUCCESS;
+    if(Irp->RequestorMode != KernelMode &&
+            Hider::IsProcessHidden((ULONG)(ULONG_PTR)PsGetCurrentProcessId()))
+    {
+        RetStatus = STATUS_ACCESS_DENIED;
+        Irp->IoStatus.Status = RetStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return RetStatus;
+    }
     PIO_STACK_LOCATION pIoStackIrp = IoGetCurrentIrpStackLocation(Irp);
     if(pIoStackIrp)
     {
@@ -115,8 +139,8 @@ extern "C" NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRI
     DriverObject->DriverUnload = DriverUnload;
     for(unsigned int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         DriverObject->MajorFunction[i] = DriverDefaultHandler;
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = DriverCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DriverCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = DriverCreate;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DriverClose;
     DriverObject->MajorFunction[IRP_MJ_WRITE] = DriverWrite;
 
     //read ntdll.dll from disk so we can use it for exports
