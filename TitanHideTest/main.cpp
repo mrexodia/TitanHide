@@ -82,13 +82,15 @@ bool CheckProcessDebugObjectHandle()
     const NTSTATUS StatusPortNotSet = (NTSTATUS)0xC0000353L;
     const NTSTATUS StatusDatatypeMisalignment = (NTSTATUS)0x80000002L;
     const ULONG SentinelReturnLength = 0xB6B6B6B6;
-#ifdef _WIN64
-    const ULONG UnwrittenReturnLength = SentinelReturnLength;
-#else
-    // The WOW64 thunk leaves this value when the native call does not write
-    // ReturnLength.
-    const ULONG UnwrittenReturnLength = (ULONG)-(LONG)sizeof(ULONG);
+    BOOL IsWow64 = FALSE;
+#ifndef _WIN64
+    IsWow64Process(GetCurrentProcess(), &IsWow64);
 #endif
+    // The WOW64 thunk leaves -(LONG)sizeof(ULONG) when the native call does not
+    // write ReturnLength; native x86 and x64 leave the caller's sentinel intact.
+    const ULONG UnwrittenReturnLength = IsWow64
+                                        ? (ULONG)-(LONG)sizeof(ULONG)
+                                        : SentinelReturnLength;
     const ULONG_PTR SentinelHandle = (ULONG_PTR)-1;
 
     pNtQueryInformationProcess NtQIP = (pNtQueryInformationProcess)
@@ -160,6 +162,48 @@ bool CheckProcessDebugObjectHandle()
         ReturnSize = SentinelReturnLength;
         Status = NtQIP(LimitedProcess,
                        30,
+                       nullptr,
+                       sizeof(HANDLE),
+                       &ReturnSize);
+        if(Status != StatusAccessDenied || ReturnSize != SentinelReturnLength)
+        {
+            printf("ProcessDebugObjectHandle limited null-buffer mismatch: %08X\n", Status);
+            Detected = true;
+        }
+
+        ReturnSize = SentinelReturnLength;
+        Status = NtQIP(LimitedProcess,
+                       30,
+                       (PVOID)(ULONG_PTR)-4096,
+                       sizeof(HANDLE),
+                       &ReturnSize);
+        if(Status != StatusAccessViolation || ReturnSize != SentinelReturnLength)
+        {
+            printf("ProcessDebugObjectHandle kernel-buffer order mismatch: %08X\n", Status);
+            Detected = true;
+        }
+
+        PVOID ReadOnlyPage = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+        if(ReadOnlyPage != nullptr)
+        {
+            memset(Output, 0xA5, sizeof(Output));
+            Status = NtQIP(LimitedProcess,
+                           30,
+                           Output,
+                           sizeof(HANDLE),
+                           (PULONG)ReadOnlyPage);
+            if(Status != StatusAccessViolation)
+            {
+                printf("ProcessDebugObjectHandle return-length probe order mismatch: %08X\n", Status);
+                Detected = true;
+            }
+            VirtualFree(ReadOnlyPage, 0, MEM_RELEASE);
+        }
+
+        memset(Output, 0xA5, sizeof(Output));
+        ReturnSize = SentinelReturnLength;
+        Status = NtQIP(LimitedProcess,
+                       30,
                        Output,
                        sizeof(HANDLE),
                        &ReturnSize);
@@ -203,11 +247,8 @@ bool CheckProcessDebugObjectHandle()
             CloseHandle((HANDLE)DebugHandle);
         return true;
     }
-    if(Status != StatusPortNotSet || ReturnSize != sizeof(HANDLE)
-#ifdef _WIN64
-            || DebugHandle != 0
-#endif
-      )
+    if(Status != StatusPortNotSet || ReturnSize != sizeof(HANDLE) ||
+            (!IsWow64 && DebugHandle != 0))
     {
         printf("ProcessDebugObjectHandle result contract mismatch: %08X, %u\n", Status, ReturnSize);
         Detected = true;

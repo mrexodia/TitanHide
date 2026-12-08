@@ -1088,17 +1088,39 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
 
     ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
 
-    // Handle ProcessDebugObjectHandle early
+    // Handle ProcessDebugObjectHandle early (including nullptr output so a
+    // faulting native call cannot leak a real DebugObject handle into the
+    // caller's handle table via DbgkOpenProcessDebugPort).
     if(ProcessInformationClass == ProcessDebugObjectHandle &&
-            ProcessInformation != nullptr &&
             ProcessInformationLength == sizeof(HANDLE) &&
             Hider::IsHidden(pid, HideProcessDebugObjectHandle))
     {
-        // The native service checks the output alignment before validating the
-        // process handle or its access rights. Keep that ordering observable to
-        // callers using a restricted handle and a deliberately bad buffer.
+        // Match native validation order:
+        // 1. ProcessInformation alignment and user-space range (without paging)
+        // 2. ReturnLength writeability probe
+        // 3. Process handle access validation (PROCESS_QUERY_INFORMATION)
+        // 4. ProcessInformation writeability probe and output writes
         if(((ULONG_PTR)ProcessInformation & (sizeof(ULONG) - 1)) != 0)
             return STATUS_DATATYPE_MISALIGNMENT;
+
+        const ULONG_PTR OutputAddress = (ULONG_PTR)ProcessInformation;
+        if(OutputAddress >= MmUserProbeAddress ||
+                MmUserProbeAddress - OutputAddress < sizeof(HANDLE))
+        {
+            return STATUS_ACCESS_VIOLATION;
+        }
+
+        if(ReturnLength != nullptr)
+        {
+            __try
+            {
+                ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                return GetExceptionCode();
+            }
+        }
 
         PEPROCESS Process;
         NTSTATUS Status = ObReferenceObjectByHandle(ProcessHandle,
@@ -1116,16 +1138,16 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
 
         __try
         {
-            // Alignment was checked above; probe accessibility only after the
-            // process handle has passed PROCESS_QUERY_INFORMATION validation.
+            // Alignment and user range were checked above; probe writeability
+            // only after the process handle passes access validation.
             ProbeForWrite(ProcessInformation, sizeof(HANDLE), 1);
 
-            if (ReturnLength != nullptr)
+            if(ReturnLength != nullptr)
                 ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
 
             *(PHANDLE)ProcessInformation = nullptr;
 
-            if (ReturnLength != nullptr)
+            if(ReturnLength != nullptr)
                 *ReturnLength = sizeof(HANDLE);
         }
         __except(EXCEPTION_EXECUTE_HANDLER)
