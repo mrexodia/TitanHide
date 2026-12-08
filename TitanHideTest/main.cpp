@@ -615,6 +615,80 @@ bool CheckGetContextFailureContract()
         }
     }
 
+    // Guest debug register round-trip (#44): NtSetContextThread followed by
+    // NtGetContextThread must reflect sanitized DR0..DR3/DR6/DR7 and clear back
+    // to zero when disabled, without disturbing any active debugger HWBP.
+    {
+        volatile ULONG DummyTarget = 0;
+        __declspec(align(16)) CONTEXT SetCtx;
+        memset(&SetCtx, 0, sizeof(SetCtx));
+        SetCtx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        SetCtx.Dr0 = (ULONG_PTR)&DummyTarget;
+#ifdef _WIN64
+        SetCtx.Dr1 = 0xFFFFF80000001000ULL;
+        const DWORD64 ExpectedDr7 = 0x401ULL;
+#else
+        SetCtx.Dr1 = 0;
+        const DWORD ExpectedDr7 = 0x1UL;
+#endif
+        SetCtx.Dr6 = 0;
+        SetCtx.Dr7 = 1;
+
+        NTSTATUS Status = NtSCT(GetCurrentThread(), &SetCtx);
+        if(!NT_SUCCESS(Status))
+        {
+            printf("NtSetContextThread DR round-trip set failed: %08X\n", Status);
+            Detected = true;
+        }
+        else
+        {
+            __declspec(align(16)) CONTEXT GetCtx;
+            memset(&GetCtx, 0xA5, sizeof(GetCtx));
+            GetCtx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            Status = NtGCT(GetCurrentThread(), &GetCtx);
+            if(!NT_SUCCESS(Status) ||
+                    GetCtx.Dr0 != (ULONG_PTR)&DummyTarget ||
+                    GetCtx.Dr1 != 0 ||
+                    GetCtx.Dr6 != 0xFFFF0FF0UL ||
+                    GetCtx.Dr7 != ExpectedDr7)
+            {
+                printf("NtGetContextThread DR round-trip mismatch: st=%08X dr0=%p dr1=%p dr6=%llX dr7=%llX\n",
+                       Status,
+                       (void*)(ULONG_PTR)GetCtx.Dr0,
+                       (void*)(ULONG_PTR)GetCtx.Dr1,
+                       (unsigned long long)GetCtx.Dr6,
+                       (unsigned long long)GetCtx.Dr7);
+                Detected = true;
+            }
+
+            // Clearing DR7/DR0 must reset readback to zero.
+            memset(&SetCtx, 0, sizeof(SetCtx));
+            SetCtx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            Status = NtSCT(GetCurrentThread(), &SetCtx);
+            if(!NT_SUCCESS(Status))
+            {
+                printf("NtSetContextThread DR clear failed: %08X\n", Status);
+                Detected = true;
+            }
+            else
+            {
+                memset(&GetCtx, 0xA5, sizeof(GetCtx));
+                GetCtx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                Status = NtGCT(GetCurrentThread(), &GetCtx);
+                if(!NT_SUCCESS(Status) ||
+                        GetCtx.Dr0 != 0 || GetCtx.Dr6 != 0 || GetCtx.Dr7 != 0)
+                {
+                    printf("NtGetContextThread DR clear mismatch: st=%08X dr0=%p dr6=%llX dr7=%llX\n",
+                           Status,
+                           (void*)(ULONG_PTR)GetCtx.Dr0,
+                           (unsigned long long)GetCtx.Dr6,
+                           (unsigned long long)GetCtx.Dr7);
+                    Detected = true;
+                }
+            }
+        }
+    }
+
     return Detected;
 }
 

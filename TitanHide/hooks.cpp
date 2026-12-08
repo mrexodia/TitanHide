@@ -411,6 +411,7 @@ static VOID NTAPI ProcessNotifyCallback(
     {
         Hider::ProcessTerminated((ULONG)(ULONG_PTR)ProcessId);
         Hooks::ClearVirtualThreadHides((ULONG)(ULONG_PTR)ProcessId, false);
+        Hooks::ClearVirtualDebugRegisters((ULONG)(ULONG_PTR)ProcessId, false);
     }
 }
 
@@ -522,6 +523,259 @@ static bool HasVirtualThreadHide(PETHREAD Thread)
     return Found;
 }
 
+struct VIRTUAL_DEBUG_REGISTERS
+{
+    ULONG64 Dr0;
+    ULONG64 Dr1;
+    ULONG64 Dr2;
+    ULONG64 Dr3;
+    ULONG64 Dr6;
+    ULONG64 Dr7;
+};
+
+struct VIRTUAL_DEBUG_REGISTERS_ENTRY
+{
+    HANDLE ProcessId;
+    PETHREAD Thread;
+    VIRTUAL_DEBUG_REGISTERS Registers;
+};
+
+static constexpr ULONG MAX_VIRTUAL_DEBUG_REGISTERS_ENTRIES = 4096;
+static VIRTUAL_DEBUG_REGISTERS_ENTRY gVirtualDebugRegistersEntries[MAX_VIRTUAL_DEBUG_REGISTERS_ENTRIES];
+static ULONG gVirtualDebugRegistersEntryCount = 0;
+static KSPIN_LOCK gVirtualDebugRegistersLock;
+
+static void RemoveVirtualDebugRegisters(PETHREAD Thread)
+{
+    PETHREAD RemovedThread = nullptr;
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualDebugRegistersLock, &Irql);
+    for(ULONG i = 0; i < gVirtualDebugRegistersEntryCount; i++)
+    {
+        if(gVirtualDebugRegistersEntries[i].Thread == Thread)
+        {
+            RemovedThread = gVirtualDebugRegistersEntries[i].Thread;
+            gVirtualDebugRegistersEntries[i] =
+                gVirtualDebugRegistersEntries[--gVirtualDebugRegistersEntryCount];
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gVirtualDebugRegistersLock, Irql);
+    if(RemovedThread != nullptr)
+        ObDereferenceObject(RemovedThread);
+}
+
+static void SetVirtualDebugRegisters(
+    PETHREAD Thread,
+    const VIRTUAL_DEBUG_REGISTERS* Registers,
+    bool Active)
+{
+    if(!Active)
+    {
+        RemoveVirtualDebugRegisters(Thread);
+        return;
+    }
+
+    const HANDLE ProcessIdHandle = PsGetProcessId(PsGetThreadProcess(Thread));
+    const ULONG ProcessId = (ULONG)(ULONG_PTR)ProcessIdHandle;
+    if(!Hider::IsHidden(ProcessId, HideNtSetContextThread))
+    {
+        RemoveVirtualDebugRegisters(Thread);
+        return;
+    }
+
+    PETHREAD EvictedThread = nullptr;
+    bool Stored = false;
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualDebugRegistersLock, &Irql);
+    for(ULONG i = 0; i < gVirtualDebugRegistersEntryCount; i++)
+    {
+        if(gVirtualDebugRegistersEntries[i].Thread == Thread)
+        {
+            gVirtualDebugRegistersEntries[i].Registers = *Registers;
+            Stored = true;
+            break;
+        }
+    }
+
+    if(!Stored)
+    {
+        if(gVirtualDebugRegistersEntryCount == MAX_VIRTUAL_DEBUG_REGISTERS_ENTRIES)
+        {
+            for(ULONG i = 0; i < gVirtualDebugRegistersEntryCount; i++)
+            {
+                if(PsIsThreadTerminating(gVirtualDebugRegistersEntries[i].Thread))
+                {
+                    EvictedThread = gVirtualDebugRegistersEntries[i].Thread;
+                    gVirtualDebugRegistersEntries[i] =
+                        gVirtualDebugRegistersEntries[--gVirtualDebugRegistersEntryCount];
+                    break;
+                }
+            }
+        }
+
+        if(gVirtualDebugRegistersEntryCount < MAX_VIRTUAL_DEBUG_REGISTERS_ENTRIES)
+        {
+            ObReferenceObject(Thread);
+            VIRTUAL_DEBUG_REGISTERS_ENTRY& Entry =
+                gVirtualDebugRegistersEntries[gVirtualDebugRegistersEntryCount++];
+            Entry.ProcessId = ProcessIdHandle;
+            Entry.Thread = Thread;
+            Entry.Registers = *Registers;
+            Stored = true;
+        }
+    }
+    KeReleaseSpinLock(&gVirtualDebugRegistersLock, Irql);
+
+    if(EvictedThread != nullptr)
+        ObDereferenceObject(EvictedThread);
+
+    if(Stored && !Hider::IsHidden(ProcessId, HideNtSetContextThread))
+        RemoveVirtualDebugRegisters(Thread);
+}
+
+static void RecordVirtualDebugRegistersForHandle(
+    HANDLE ThreadHandle,
+    const VIRTUAL_DEBUG_REGISTERS* Registers,
+    bool Active)
+{
+    PETHREAD Thread = nullptr;
+    if(NT_SUCCESS(ObReferenceObjectByHandle(
+                      ThreadHandle,
+                      0,
+                      *PsThreadType,
+                      ExGetPreviousMode(),
+                      (PVOID*)&Thread,
+                      nullptr)))
+    {
+        SetVirtualDebugRegisters(Thread, Registers, Active);
+        ObDereferenceObject(Thread);
+    }
+}
+
+static void QueryVirtualDebugRegistersForHandle(
+    HANDLE ThreadHandle,
+    VIRTUAL_DEBUG_REGISTERS* OutRegisters)
+{
+    *OutRegisters = {};
+    PETHREAD Thread = nullptr;
+    if(!NT_SUCCESS(ObReferenceObjectByHandle(
+                       ThreadHandle,
+                       0,
+                       *PsThreadType,
+                       ExGetPreviousMode(),
+                       (PVOID*)&Thread,
+                       nullptr)))
+    {
+        return;
+    }
+
+    KIRQL Irql;
+    KeAcquireSpinLock(&gVirtualDebugRegistersLock, &Irql);
+    for(ULONG i = 0; i < gVirtualDebugRegistersEntryCount; i++)
+    {
+        if(gVirtualDebugRegistersEntries[i].Thread == Thread)
+        {
+            *OutRegisters = gVirtualDebugRegistersEntries[i].Registers;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gVirtualDebugRegistersLock, Irql);
+    ObDereferenceObject(Thread);
+}
+
+void Hooks::ClearVirtualDebugRegisters(ULONG ProcessId, bool AllProcesses)
+{
+    while(true)
+    {
+        PETHREAD Thread = nullptr;
+        KIRQL Irql;
+        KeAcquireSpinLock(&gVirtualDebugRegistersLock, &Irql);
+        for(ULONG i = 0; i < gVirtualDebugRegistersEntryCount; i++)
+        {
+            if(AllProcesses ||
+                    gVirtualDebugRegistersEntries[i].ProcessId ==
+                        (HANDLE)(ULONG_PTR)ProcessId)
+            {
+                Thread = gVirtualDebugRegistersEntries[i].Thread;
+                gVirtualDebugRegistersEntries[i] =
+                    gVirtualDebugRegistersEntries[--gVirtualDebugRegistersEntryCount];
+                break;
+            }
+        }
+        KeReleaseSpinLock(&gVirtualDebugRegistersLock, Irql);
+
+        if(Thread == nullptr)
+            break;
+        ObDereferenceObject(Thread);
+    }
+}
+
+static bool SanitizeNativeDebugRegisters(
+    const PCONTEXT Context,
+    VIRTUAL_DEBUG_REGISTERS* OutRegisters)
+{
+    *OutRegisters = {};
+#ifdef _WIN64
+    const ULONG64 Dr0 = Context->Dr0 < MmUserProbeAddress ? Context->Dr0 : 0;
+    const ULONG64 Dr1 = Context->Dr1 < MmUserProbeAddress ? Context->Dr1 : 0;
+    const ULONG64 Dr2 = Context->Dr2 < MmUserProbeAddress ? Context->Dr2 : 0;
+    const ULONG64 Dr3 = Context->Dr3 < MmUserProbeAddress ? Context->Dr3 : 0;
+    const ULONG64 Dr7 = Context->Dr7 & 0xFFFF0355ULL;
+    if((Dr7 & 0x55ULL) == 0)
+        return false;
+    OutRegisters->Dr0 = Dr0;
+    OutRegisters->Dr1 = Dr1;
+    OutRegisters->Dr2 = Dr2;
+    OutRegisters->Dr3 = Dr3;
+    OutRegisters->Dr6 = 0xFFFF0FF0ULL;
+    OutRegisters->Dr7 = Dr7 | 0x400ULL;
+    return true;
+#else
+    const ULONG Dr0 = Context->Dr0 < MmUserProbeAddress ? Context->Dr0 : 0;
+    const ULONG Dr1 = Context->Dr1 < MmUserProbeAddress ? Context->Dr1 : 0;
+    const ULONG Dr2 = Context->Dr2 < MmUserProbeAddress ? Context->Dr2 : 0;
+    const ULONG Dr3 = Context->Dr3 < MmUserProbeAddress ? Context->Dr3 : 0;
+    ULONG Dr7 = Context->Dr7 & 0xFFFF0155UL;
+    if(Dr0 == 0 && Dr1 == 0 && Dr2 == 0 && Dr3 == 0 && Dr7 == 0)
+        return false;
+    if(Dr7 == 0)
+        Dr7 = 0x100UL;
+    OutRegisters->Dr0 = Dr0;
+    OutRegisters->Dr1 = Dr1;
+    OutRegisters->Dr2 = Dr2;
+    OutRegisters->Dr3 = Dr3;
+    OutRegisters->Dr6 = 0xFFFF0FF0ULL;
+    OutRegisters->Dr7 = Dr7;
+    return true;
+#endif
+}
+
+#ifdef _WIN64
+static bool SanitizeWow64DebugRegisters(
+    const PWOW64_CONTEXT Context,
+    VIRTUAL_DEBUG_REGISTERS* OutRegisters)
+{
+    *OutRegisters = {};
+    const ULONG Dr0 = Context->Dr0;
+    const ULONG Dr1 = Context->Dr1;
+    const ULONG Dr2 = Context->Dr2;
+    const ULONG Dr3 = Context->Dr3;
+    ULONG Dr7 = Context->Dr7 & 0xFFFF0155UL;
+    if(Dr0 == 0 && Dr1 == 0 && Dr2 == 0 && Dr3 == 0 && Dr7 == 0)
+        return false;
+    if(Dr7 == 0)
+        Dr7 = 0x100UL;
+    OutRegisters->Dr0 = Dr0;
+    OutRegisters->Dr1 = Dr1;
+    OutRegisters->Dr2 = Dr2;
+    OutRegisters->Dr3 = Dr3;
+    OutRegisters->Dr6 = 0xFFFF0FF0ULL;
+    OutRegisters->Dr7 = Dr7;
+    return true;
+}
+#endif
+
 static void RegisterCreatedVirtualThreadHide(
     PHANDLE ThreadHandle,
     bool ResumeCreatedThread)
@@ -615,15 +869,18 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
                 ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
                 Wow64Context->ContextFlags = OriginalContextFlags;
 
-                // If debug registers were requested successfully, zero user input.
+                // If debug registers were requested successfully, return virtualized
+                // guest debug registers (or zero if none were set by the process).
                 if(NT_SUCCESS(Status) && DebugRegistersRequested)
                 {
-                    Wow64Context->Dr0 = 0;
-                    Wow64Context->Dr1 = 0;
-                    Wow64Context->Dr2 = 0;
-                    Wow64Context->Dr3 = 0;
-                    Wow64Context->Dr6 = 0;
-                    Wow64Context->Dr7 = 0;
+                    VIRTUAL_DEBUG_REGISTERS VirtualDrs;
+                    QueryVirtualDebugRegistersForHandle(ThreadHandle, &VirtualDrs);
+                    Wow64Context->Dr0 = (ULONG)VirtualDrs.Dr0;
+                    Wow64Context->Dr1 = (ULONG)VirtualDrs.Dr1;
+                    Wow64Context->Dr2 = (ULONG)VirtualDrs.Dr2;
+                    Wow64Context->Dr3 = (ULONG)VirtualDrs.Dr3;
+                    Wow64Context->Dr6 = (ULONG)VirtualDrs.Dr6;
+                    Wow64Context->Dr7 = (ULONG)VirtualDrs.Dr7;
                 }
             }
             __except(EXCEPTION_EXECUTE_HANDLER)
@@ -837,7 +1094,8 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
     else if(ThreadInformationClass == ThreadWow64Context &&
             ThreadInformation != nullptr &&
             ThreadInformationLength == sizeof(WOW64_CONTEXT) &&
-            Hider::IsHidden(pid, HideNtSetContextThread))
+            Hider::IsHidden(pid, HideNtSetContextThread) &&
+            Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtSetContextThread))
     {
         PWOW64_CONTEXT Wow64Context = (PWOW64_CONTEXT)ThreadInformation;
         if(((ULONG_PTR)Wow64Context & (TYPE_ALIGNMENT(WOW64_CONTEXT) - 1)) != 0)
@@ -876,6 +1134,19 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
             return CopyStatus;
         if(CopyResult == StrippedContextCopySucceeded)
         {
+            VIRTUAL_DEBUG_REGISTERS CapturedDrs = {};
+            bool CapturedActive = false;
+            bool CapturedValid = false;
+            __try
+            {
+                CapturedActive = SanitizeWow64DebugRegisters((PWOW64_CONTEXT)CopiedContext, &CapturedDrs);
+                CapturedValid = true;
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                CapturedValid = false;
+            }
+
             const NTSTATUS Status = Undocumented::NtSetInformationThread(
                                         ThreadHandle,
                                         ThreadInformationClass,
@@ -883,13 +1154,21 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
                                         ThreadInformationLength);
             SIZE_T RegionSize = 0;
             ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
+            if(NT_SUCCESS(Status) && CapturedValid)
+                RecordVirtualDebugRegistersForHandle(ThreadHandle, &CapturedDrs, CapturedActive);
             return Status;
         }
 
+        VIRTUAL_DEBUG_REGISTERS CapturedDrs = {};
+        bool CapturedActive = false;
+        bool CapturedValid = false;
         bool ContextFlagsModified = false;
         __try
         {
             ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+            ProbeForRead(Wow64Context, sizeof(WOW64_CONTEXT), 1);
+            CapturedActive = SanitizeWow64DebugRegisters(Wow64Context, &CapturedDrs);
+            CapturedValid = true;
             Wow64Context->ContextFlags = OriginalContextFlags & ~0x10;
             ContextFlagsModified = true;
         }
@@ -912,6 +1191,9 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
                 NOTHING;
             }
         }
+
+        if(NT_SUCCESS(Status) && CapturedValid)
+            RecordVirtualDebugRegistersForHandle(ThreadHandle, &CapturedDrs, CapturedActive);
 
         return Status;
     }
@@ -1945,17 +2227,26 @@ static NTSTATUS NTAPI HookNtGetContextThread(
             // while leaving DebugControl untouched.
             if(NT_SUCCESS(ret))
             {
-                Context->Dr0 = 0;
-                Context->Dr1 = 0;
-                Context->Dr2 = 0;
-                Context->Dr3 = 0;
-                Context->Dr6 = 0;
-                Context->Dr7 = 0;
+                VIRTUAL_DEBUG_REGISTERS VirtualDrs;
+                QueryVirtualDebugRegistersForHandle(ThreadHandle, &VirtualDrs);
 #ifdef _WIN64
+                Context->Dr0 = VirtualDrs.Dr0;
+                Context->Dr1 = VirtualDrs.Dr1;
+                Context->Dr2 = VirtualDrs.Dr2;
+                Context->Dr3 = VirtualDrs.Dr3;
+                Context->Dr6 = VirtualDrs.Dr6;
+                Context->Dr7 = VirtualDrs.Dr7;
                 Context->LastBranchToRip = 0;
                 Context->LastBranchFromRip = 0;
                 Context->LastExceptionToRip = 0;
                 Context->LastExceptionFromRip = 0;
+#else
+                Context->Dr0 = (ULONG)VirtualDrs.Dr0;
+                Context->Dr1 = (ULONG)VirtualDrs.Dr1;
+                Context->Dr2 = (ULONG)VirtualDrs.Dr2;
+                Context->Dr3 = (ULONG)VirtualDrs.Dr3;
+                Context->Dr6 = (ULONG)VirtualDrs.Dr6;
+                Context->Dr7 = (ULONG)VirtualDrs.Dr7;
 #endif
             }
         }
@@ -1974,7 +2265,8 @@ static NTSTATUS NTAPI HookNtSetContextThread(
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     if(PreviousMode == KernelMode ||
             Context == nullptr ||
-            !Hider::IsHidden(pid, HideNtSetContextThread))
+            !Hider::IsHidden(pid, HideNtSetContextThread) ||
+            !Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtSetContextThread))
     {
         return Undocumented::NtSetContextThread(ThreadHandle, Context);
     }
@@ -2017,16 +2309,37 @@ static NTSTATUS NTAPI HookNtSetContextThread(
         return CopyStatus;
     if(CopyResult == StrippedContextCopySucceeded)
     {
+        VIRTUAL_DEBUG_REGISTERS CapturedDrs = {};
+        bool CapturedActive = false;
+        bool CapturedValid = false;
+        __try
+        {
+            CapturedActive = SanitizeNativeDebugRegisters((PCONTEXT)CopiedContext, &CapturedDrs);
+            CapturedValid = true;
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            CapturedValid = false;
+        }
+
         const NTSTATUS Status = Undocumented::NtSetContextThread(ThreadHandle, (PCONTEXT)CopiedContext);
         SIZE_T RegionSize = 0;
         ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
+        if(NT_SUCCESS(Status) && CapturedValid)
+            RecordVirtualDebugRegistersForHandle(ThreadHandle, &CapturedDrs, CapturedActive);
         return Status;
     }
 
+    VIRTUAL_DEBUG_REGISTERS CapturedDrs = {};
+    bool CapturedActive = false;
+    bool CapturedValid = false;
     bool ContextFlagsModified = false;
     __try
     {
         ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
+        ProbeForRead(Context, sizeof(CONTEXT), 1);
+        CapturedActive = SanitizeNativeDebugRegisters(Context, &CapturedDrs);
+        CapturedValid = true;
         Context->ContextFlags = OriginalContextFlags & ~0x10;
         ContextFlagsModified = true;
     }
@@ -2048,6 +2361,8 @@ static NTSTATUS NTAPI HookNtSetContextThread(
         {
         }
     }
+    if(NT_SUCCESS(ret) && CapturedValid)
+        RecordVirtualDebugRegistersForHandle(ThreadHandle, &CapturedDrs, CapturedActive);
     return ret;
 }
 
@@ -2179,6 +2494,8 @@ int Hooks::Initialize()
     KeInitializeSpinLock(&gVirtualThreadHideLock);
     gPendingThreadHideCount = 0;
     gVirtualThreadHideEntryCount = 0;
+    KeInitializeSpinLock(&gVirtualDebugRegistersLock);
+    gVirtualDebugRegistersEntryCount = 0;
     gProcessNotifyRegistered = NT_SUCCESS(PsSetCreateProcessNotifyRoutine(ProcessNotifyCallback, FALSE));
     gThreadNotifyRegistered = NT_SUCCESS(PsSetCreateThreadNotifyRoutine(ThreadNotifyCallback));
 
@@ -2256,4 +2573,5 @@ void Hooks::Deinitialize()
     }
 
     ClearVirtualThreadHides(0, true);
+    ClearVirtualDebugRegisters(0, true);
 }

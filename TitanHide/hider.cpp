@@ -153,6 +153,8 @@ bool Hider::ProcessData(PVOID Buffer, ULONG Size)
             KeReleaseSpinLock(&HideEntriesLock, Irql);
             if((HideInfo[i].Type & (ULONG)HideThreadHideFromDebugger) != 0)
                 Hooks::ClearVirtualThreadHides(HideInfo[i].Pid, false);
+            if((HideInfo[i].Type & ((ULONG)HideNtGetContextThread | (ULONG)HideNtSetContextThread)) != 0)
+                Hooks::ClearVirtualDebugRegisters(HideInfo[i].Pid, false);
         }
         break;
 
@@ -163,6 +165,7 @@ bool Hider::ProcessData(PVOID Buffer, ULONG Size)
             EntryClear();
             KeReleaseSpinLock(&HideEntriesLock, Irql);
             Hooks::ClearVirtualThreadHides(0, true);
+            Hooks::ClearVirtualDebugRegisters(0, true);
         }
         break;
         }
