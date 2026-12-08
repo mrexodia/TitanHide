@@ -7,6 +7,7 @@
 #include "log.h"
 
 static HOOK hNtQueryInformationProcess = 0;
+static HOOK hNtSetInformationProcess = 0;
 static HOOK hNtQueryInformationThread = 0;
 static HOOK hNtQueryObject = 0;
 static HOOK hNtQuerySystemInformation = 0;
@@ -1251,7 +1252,7 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
                 {
                     BACKUP_RETURNLENGTH();
 
-                    *(unsigned int*)ProcessInformation = TRUE;
+                    *(unsigned int*)ProcessInformation = Hider::GetDebugFlags(pid);
 
                     RESTORE_RETURNLENGTH();
                 }
@@ -1282,6 +1283,52 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
         }
     }
     return ret;
+}
+
+static NTSTATUS NTAPI HookNtSetInformationProcess(
+    IN HANDLE ProcessHandle,
+    IN PROCESSINFOCLASS ProcessInformationClass,
+    IN PVOID ProcessInformation,
+    IN ULONG ProcessInformationLength)
+{
+    if(ExGetPreviousMode() == KernelMode)
+        return Undocumented::NtSetInformationProcess(
+                   ProcessHandle,
+                   ProcessInformationClass,
+                   ProcessInformation,
+                   ProcessInformationLength);
+
+    ULONG DebugFlagsValue = 0;
+    ULONG TargetPid = 0;
+    bool TrackDebugFlags = false;
+    if(ProcessInformationClass == ProcessDebugFlags &&
+            ProcessInformation != nullptr &&
+            ProcessInformationLength == sizeof(ULONG))
+    {
+        TargetPid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
+        if(Hider::IsHidden(TargetPid, HideProcessDebugFlags))
+        {
+            __try
+            {
+                ProbeForRead(ProcessInformation, sizeof(ULONG), 1);
+                DebugFlagsValue = *(PULONG)ProcessInformation;
+                TrackDebugFlags = true;
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                TrackDebugFlags = false;
+            }
+        }
+    }
+
+    const NTSTATUS Status = Undocumented::NtSetInformationProcess(
+                                ProcessHandle,
+                                ProcessInformationClass,
+                                ProcessInformation,
+                                ProcessInformationLength);
+    if(NT_SUCCESS(Status) && TrackDebugFlags)
+        Hider::SetDebugFlags(TargetPid, DebugFlagsValue);
+    return Status;
 }
 
 static NTSTATUS NTAPI HookNtGetContextThread(
@@ -1485,6 +1532,9 @@ int Hooks::Initialize()
     hNtQueryInformationProcess = SSDT::Hook("NtQueryInformationProcess", (void*)HookNtQueryInformationProcess);
     if(hNtQueryInformationProcess)
         hook_count++;
+    hNtSetInformationProcess = SSDT::Hook("NtSetInformationProcess", (void*)HookNtSetInformationProcess);
+    if(hNtSetInformationProcess)
+        hook_count++;
     hNtQueryInformationThread = SSDT::Hook("NtQueryInformationThread", (void*)HookNtQueryInformationThread);
     if(hNtQueryInformationThread)
         hook_count++;
@@ -1524,6 +1574,7 @@ int Hooks::Initialize()
 void Hooks::Deinitialize()
 {
     SSDT::Unhook(hNtQueryInformationProcess, true);
+    SSDT::Unhook(hNtSetInformationProcess, true);
     SSDT::Unhook(hNtQueryInformationThread, true);
     SSDT::Unhook(hNtQueryObject, true);
     SSDT::Unhook(hNtQuerySystemInformation, true);

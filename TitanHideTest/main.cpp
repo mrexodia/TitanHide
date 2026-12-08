@@ -484,6 +484,79 @@ bool CheckGetContextFailureContract()
     return false;
 }
 
+bool CheckProcessDebugFlagsContract()
+{
+    typedef NTSTATUS(NTAPI * pNtQueryInformationProcess)(HANDLE, UINT, PVOID, ULONG, PULONG);
+    typedef NTSTATUS(NTAPI * pNtSetInformationProcess)(HANDLE, UINT, PVOID, ULONG);
+    pNtQueryInformationProcess NtQIP = (pNtQueryInformationProcess)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQueryInformationProcess");
+    pNtSetInformationProcess NtSIP = (pNtSetInformationProcess)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtSetInformationProcess");
+    if(NtQIP == nullptr || NtSIP == nullptr)
+        return false;
+
+    const UINT ProcessDebugFlagsClass = 0x1F;
+    const NTSTATUS StatusInvalidParameter = (NTSTATUS)0xC000000DL;
+    bool Detected = false;
+
+    ULONG Value = 0;
+    ULONG ReturnLength = 0;
+    NTSTATUS Status = NtQIP(GetCurrentProcess(), ProcessDebugFlagsClass, &Value, sizeof(Value), &ReturnLength);
+    if(!NT_SUCCESS(Status) || Value != TRUE || ReturnLength != sizeof(Value))
+    {
+        printf("ProcessDebugFlags initial contract mismatch: %08X, %u, %u\n", Status, Value, ReturnLength);
+        Detected = true;
+    }
+
+    ULONG InvalidValue = 2;
+    Status = NtSIP(GetCurrentProcess(), ProcessDebugFlagsClass, &InvalidValue, sizeof(InvalidValue));
+    if(Status != StatusInvalidParameter)
+    {
+        printf("ProcessDebugFlags invalid-set contract mismatch: %08X\n", Status);
+        Detected = true;
+    }
+
+    // Setting NoDebugInherit to 0 must be reflected in subsequent queries.
+    ULONG ZeroValue = 0;
+    Status = NtSIP(GetCurrentProcess(), ProcessDebugFlagsClass, &ZeroValue, sizeof(ZeroValue));
+    if(!NT_SUCCESS(Status))
+    {
+        printf("ProcessDebugFlags set(0) failed: %08X\n", Status);
+        Detected = true;
+    }
+    else
+    {
+        Value = 0xFFFFFFFF;
+        ReturnLength = 0;
+        Status = NtQIP(GetCurrentProcess(), ProcessDebugFlagsClass, &Value, sizeof(Value), &ReturnLength);
+        if(!NT_SUCCESS(Status) || Value != 0 || ReturnLength != sizeof(Value))
+        {
+            printf("ProcessDebugFlags set(0) round-trip mismatch: %08X, %u, %u\n", Status, Value, ReturnLength);
+            Detected = true;
+        }
+
+        ULONG OneValue = 1;
+        Status = NtSIP(GetCurrentProcess(), ProcessDebugFlagsClass, &OneValue, sizeof(OneValue));
+        if(!NT_SUCCESS(Status))
+        {
+            printf("ProcessDebugFlags restore(1) failed: %08X\n", Status);
+            Detected = true;
+        }
+        else
+        {
+            Value = 0;
+            Status = NtQIP(GetCurrentProcess(), ProcessDebugFlagsClass, &Value, sizeof(Value), &ReturnLength);
+            if(!NT_SUCCESS(Status) || Value != 1 || ReturnLength != sizeof(Value))
+            {
+                printf("ProcessDebugFlags restore(1) round-trip mismatch: %08X, %u, %u\n", Status, Value, ReturnLength);
+                Detected = true;
+            }
+        }
+    }
+
+    return Detected;
+}
+
 typedef struct _OBJECT_TYPE_INFORMATION
 {
     UNICODE_STRING TypeName;
@@ -1016,12 +1089,13 @@ int main(int argc, char* argv[])
     if(argc == 2 && strcmp(argv[1], "--native-contracts") == 0)
     {
         const bool ProcessDebugObject = CheckProcessDebugObjectHandle();
+        const bool ProcessDebugFlags = CheckProcessDebugFlagsContract();
         const bool ThreadHide = CheckThreadHideFromDebuggerContract();
         const bool GetContextFailure = CheckGetContextFailureContract();
         const bool ObjectTypesOverlap = CheckObjectTypesInformationOverlapContract();
-        printf("Native contracts: ProcessDebugObject=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d\n",
-               ProcessDebugObject, ThreadHide, GetContextFailure, ObjectTypesOverlap);
-        return ProcessDebugObject || ThreadHide || GetContextFailure || ObjectTypesOverlap ? 1 : 0;
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d GetContextFailure=%d ObjectTypesOverlap=%d\n",
+               ProcessDebugObject, ProcessDebugFlags, ThreadHide, GetContextFailure, ObjectTypesOverlap);
+        return ProcessDebugObject || ProcessDebugFlags || ThreadHide || GetContextFailure || ObjectTypesOverlap ? 1 : 0;
     }
 
     char title[256] = "";
@@ -1036,6 +1110,7 @@ int main(int argc, char* argv[])
     while(1)
     {
         printf("ProcessDebugFlags: %d\n", CheckProcessDebugFlags());
+        printf("ProcessDebugFlagsContract: %d\n", CheckProcessDebugFlagsContract());
         printf("ProcessDebugPort: %d\n", CheckProcessDebugPort());
         printf("ProcessDebugObjectHandle: %d\n", CheckProcessDebugObjectHandle());
         printf("NtQueryObject: %d\n", CheckObjectList());

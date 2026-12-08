@@ -7,6 +7,7 @@ struct HIDE_ENTRY
 {
     ULONG Type;
     ULONG Pid;
+    ULONG DebugFlags;
 };
 
 #define MAX_HIDE_ENTRIES 65536
@@ -112,11 +113,17 @@ bool Hider::ProcessData(PVOID Buffer, ULONG Size)
                 HIDE_ENTRY HideEntry;
                 HideEntry.Pid = HideInfo[i].Pid;
                 HideEntry.Type = HideInfo[i].Type;
+                HideEntry.DebugFlags = TRUE;
                 EntryAdd(&HideEntry);
             }
             else
             {
+                const bool EnablingDebugFlags =
+                    (EntryGet(FoundEntry) & (ULONG)HideProcessDebugFlags) == 0 &&
+                    (HideInfo[i].Type & (ULONG)HideProcessDebugFlags) != 0;
                 EntrySet(FoundEntry, HideInfo[i].Type);
+                if(EnablingDebugFlags)
+                    HideEntries[FoundEntry].DebugFlags = TRUE;
             }
             KeReleaseSpinLock(&HideEntriesLock, Irql);
 
@@ -176,6 +183,28 @@ bool Hider::IsHidden(ULONG Pid, HIDE_TYPE Type)
     }
     KeReleaseSpinLock(&HideEntriesLock, Irql);
     return Hidden;
+}
+
+void Hider::SetDebugFlags(ULONG Pid, ULONG Flags)
+{
+    KIRQL Irql;
+    KeAcquireSpinLock(&HideEntriesLock, &Irql);
+    const int FoundEntry = EntryFind(Pid);
+    if(FoundEntry != -1)
+        HideEntries[FoundEntry].DebugFlags = Flags ? TRUE : FALSE;
+    KeReleaseSpinLock(&HideEntriesLock, Irql);
+}
+
+ULONG Hider::GetDebugFlags(ULONG Pid)
+{
+    ULONG DebugFlags = TRUE;
+    KIRQL Irql;
+    KeAcquireSpinLock(&HideEntriesLock, &Irql);
+    const int FoundEntry = EntryFind(Pid);
+    if(FoundEntry != -1)
+        DebugFlags = HideEntries[FoundEntry].DebugFlags;
+    KeReleaseSpinLock(&HideEntriesLock, Irql);
+    return DebugFlags;
 }
 
 void Hider::ProcessTerminated(ULONG Pid)
