@@ -37,6 +37,8 @@ static SSDTStruct* SSDTfind()
 
         // Find .text section
         PIMAGE_NT_HEADERS ntHeaders = RtlImageNtHeader((PVOID)kernelBase);
+        if(ntHeaders == nullptr)
+            return nullptr;
         PIMAGE_SECTION_HEADER textSection = nullptr;
         PIMAGE_SECTION_HEADER section = IMAGE_FIRST_SECTION(ntHeaders);
         for(ULONG i = 0; i < ntHeaders->FileHeader.NumberOfSections; ++i)
@@ -59,7 +61,11 @@ static SSDTStruct* SSDTfind()
         const ULONG signatureSize = sizeof(KiSystemServiceStartPattern);
         bool found = false;
         ULONG KiSSSOffset;
-        for(KiSSSOffset = 0; KiSSSOffset < textSection->Misc.VirtualSize - signatureSize; KiSSSOffset++)
+        if(textSection->Misc.VirtualSize < signatureSize)
+            return nullptr;
+        for(KiSSSOffset = 0;
+                KiSSSOffset <= textSection->Misc.VirtualSize - signatureSize;
+                KiSSSOffset++)
         {
             if(RtlCompareMemory(((unsigned char*)kernelBase + textSection->VirtualAddress + KiSSSOffset), KiSystemServiceStartPattern, signatureSize) == signatureSize)
             {

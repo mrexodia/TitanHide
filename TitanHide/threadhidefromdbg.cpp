@@ -21,6 +21,8 @@ NTSTATUS ReferenceProcessByName(_Outptr_ PEPROCESS* Process, _In_ PUNICODE_STRIN
     ULONG Size;
     if(Undocumented::ZwQuerySystemInformation(SystemProcessInformation, nullptr, 0, &Size) != STATUS_INFO_LENGTH_MISMATCH)
         return STATUS_UNSUCCESSFUL;
+    if(Size == 0 || Size > MAXULONG / 2)
+        return STATUS_INSUFFICIENT_RESOURCES;
     const PSYSTEM_PROCESS_INFORMATION SystemProcessInfo =
         (PSYSTEM_PROCESS_INFORMATION)ExAllocatePoolWithTag(NonPagedPool, 2 * Size, 'croP');
     if(SystemProcessInfo == nullptr)
@@ -213,6 +215,11 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
     Status = Undocumented::ZwQuerySystemInformation(SystemProcessInformation, nullptr, 0, &Size);
     if(Status != STATUS_INFO_LENGTH_MISMATCH)
         goto Exit;
+    if(Size == 0 || Size > MAXULONG / 2)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
 
     SystemProcessInfo = (PSYSTEM_PROCESS_INFORMATION)ExAllocatePoolWithTag(NonPagedPool, 2 * Size, 'croP');
     if(SystemProcessInfo == nullptr)

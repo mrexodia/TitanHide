@@ -5,6 +5,8 @@ static HOOK hook_internal(ULONG_PTR addr, void* newfunc)
 {
     //allocate structure
     HOOK hook = (HOOK)RtlAllocateMemory(true, sizeof(HOOKSTRUCT));
+    if(hook == nullptr)
+        return nullptr;
     //set hooking address
     hook->addr = addr;
     //set hooking opcode

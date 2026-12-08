@@ -116,6 +116,8 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
 
 PVOID PE::GetPageBase(PVOID lpHeader, ULONG* Size, PVOID ptr)
 {
+    if(lpHeader == nullptr || ptr == nullptr)
+        return 0;
     if((unsigned char*)ptr < (unsigned char*)lpHeader)
         return 0;
     ULONG dwRva = (ULONG)((unsigned char*)ptr - (unsigned char*)lpHeader);
@@ -130,6 +132,6 @@ PVOID PE::GetPageBase(PVOID lpHeader, ULONG* Size, PVOID ptr)
     if(section == -1)
         return 0;
     if(Size)
-        *Size = psh[section].SizeOfRawData;
+        *Size = psh[section].Misc.VirtualSize;
     return (PVOID)((unsigned char*)lpHeader + psh[section].VirtualAddress);
 }

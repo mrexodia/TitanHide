@@ -15,16 +15,21 @@ void InitLog(const PUNICODE_STRING DriverName)
 
 void Log(const char* format, ...)
 {
+    if(format == nullptr)
+        return;
+
     char msg[1024] = "";
     va_list vl;
     va_start(vl, format);
-    const int n = _vsnprintf(msg, sizeof(msg) / sizeof(char), format, vl);
-    msg[n] = '\0';
+    const NTSTATUS FormatStatus =
+        RtlStringCbVPrintfA(msg, sizeof(msg), format, vl);
     va_end(vl);
+    if(!NT_SUCCESS(FormatStatus) && FormatStatus != STATUS_BUFFER_OVERFLOW)
+        return;
+    msg[ARRAYSIZE(msg) - 1] = '\0';
 #ifdef _DEBUG
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, msg);
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "%s", msg);
 #endif
-    va_end(format);
     OBJECT_ATTRIBUTES objAttr;
     InitializeObjectAttributes(&objAttr, &LogFilename,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,

@@ -559,7 +559,7 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
                       0,
                       &SystemInfoBufferSize);
 
-    if(!SystemInfoBufferSize)
+    if(!SystemInfoBufferSize || SystemInfoBufferSize > MAXULONG / 2)
     {
         Log("[TITANHIDE] ZwQuerySystemInformation (1) failed...\r\n");
         return NULL;
@@ -580,7 +580,7 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
              SystemInfoBufferSize * 2,
              &SystemInfoBufferSize);
 
-    if(NT_SUCCESS(status))
+    if(NT_SUCCESS(status) && pSystemInfoBuffer->Count != 0)
     {
         pModuleBase = pSystemInfoBuffer->Module[0].ImageBase;
         if(pImageSize)
