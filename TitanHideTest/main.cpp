@@ -2272,6 +2272,155 @@ bool CheckGetContextFlagsRaceContract()
     return false;
 }
 
+bool CheckPaddingPreservationContract()
+{
+    typedef NTSTATUS(NTAPI * pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    typedef NTSTATUS(NTAPI * pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+    pNtQueryObject NtQO = (pNtQueryObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQueryObject");
+    pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQuerySystemInformation");
+    if(NtQO == nullptr || NtQSI == nullptr)
+        return false;
+
+    bool Detected = false;
+    const unsigned char Sentinel = 0xA5;
+
+    // 1. NtQueryObject(ObjectTypesInformation) must preserve caller-initialized
+    //    padding/alignment gaps (never leak uninitialized kernel pool bytes or
+    //    clobber untouched gaps).
+    ULONG TypesSize = 0;
+    NTSTATUS Status = NtQO(nullptr, ObjectTypesInformation, &TypesSize, sizeof(TypesSize), &TypesSize);
+    if(Status == (NTSTATUS)0xC0000004L && TypesSize != 0)
+    {
+        const ULONG AllocSize = TypesSize + 0x10000;
+        unsigned char* Buffer = (unsigned char*)HeapAlloc(GetProcessHeap(), 0, AllocSize);
+        if(Buffer != nullptr)
+        {
+            memset(Buffer, Sentinel, AllocSize);
+            ULONG ActualLen = 0;
+            if(NT_SUCCESS(NtQO(nullptr, ObjectTypesInformation, Buffer, AllocSize, &ActualLen)))
+            {
+                OBJECT_ALL_INFORMATION* All = (OBJECT_ALL_INFORMATION*)Buffer;
+#ifdef _WIN64
+                for(SIZE_T Off = sizeof(ULONG); Off < FIELD_OFFSET(OBJECT_ALL_INFORMATION, ObjectTypeInformation); Off++)
+                {
+                    if(Buffer[Off] != Sentinel)
+                    {
+                        printf("ObjectTypesInformation header padding clobbered at +%zu: 0x%02X\n", Off, Buffer[Off]);
+                        Detected = true;
+                        break;
+                    }
+                }
+#endif
+                unsigned char* Loc = (unsigned char*)All->ObjectTypeInformation;
+                unsigned char* BufEnd = Buffer + (ActualLen <= AllocSize ? ActualLen : AllocSize);
+                bool GapReported = false;
+                for(ULONG i = 0; i < All->NumberOfObjects && !GapReported; i++)
+                {
+                    if(Loc + sizeof(OBJECT_TYPE_INFORMATION) > BufEnd)
+                        break;
+                    OBJECT_TYPE_INFORMATION* Type = (OBJECT_TYPE_INFORMATION*)Loc;
+                    unsigned char* NameEnd = (unsigned char*)Type->TypeName.Buffer + Type->TypeName.MaximumLength;
+                    ULONG_PTR NextAddr = ((ULONG_PTR)NameEnd + sizeof(void*) - 1) & -(LONG_PTR)sizeof(void*);
+                    unsigned char* Next = (unsigned char*)NextAddr;
+                    if(NameEnd < Loc || Next > BufEnd)
+                        break;
+                    for(unsigned char* p = NameEnd; p < Next; p++)
+                    {
+                        if(*p != Sentinel)
+                        {
+                            printf("ObjectTypesInformation alignment gap clobbered (entry %u, +%zu): 0x%02X\n",
+                                   i, (SIZE_T)(p - Buffer), *p);
+                            Detected = true;
+                            GapReported = true;
+                            break;
+                        }
+                    }
+                    Loc = Next;
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, Buffer);
+        }
+    }
+
+#ifdef _WIN64
+    // 2. NtQuerySystemInformation(SystemHandleInformation) on x64 leaves the
+    //    4-byte header padding [4..7] and each entry's trailing 4-byte padding
+    //    [20..23] untouched.
+    struct PAD_HANDLE_ENTRY
+    {
+        USHORT UniqueProcessId;
+        USHORT CreatorBackTraceIndex;
+        UCHAR ObjectTypeIndex;
+        UCHAR HandleAttributes;
+        USHORT HandleValue;
+        PVOID Object;
+        ULONG GrantedAccess;
+        UCHAR TrailingPad[4];
+    };
+    struct PAD_HANDLE_INFO
+    {
+        ULONG NumberOfHandles;
+        UCHAR HeaderPad[4];
+        PAD_HANDLE_ENTRY Handles[1];
+    };
+
+    ULONG SnapSize = 256 * 1024;
+    for(ULONG Attempt = 0; Attempt < 12; Attempt++)
+    {
+        unsigned char* Snap = (unsigned char*)HeapAlloc(GetProcessHeap(), 0, SnapSize);
+        if(Snap == nullptr)
+            break;
+        memset(Snap, Sentinel, SnapSize);
+        ULONG RetLen = 0;
+        Status = NtQSI(16, Snap, SnapSize, &RetLen);
+        if(Status == (NTSTATUS)0xC0000004L)
+        {
+            HeapFree(GetProcessHeap(), 0, Snap);
+            SnapSize = RetLen > SnapSize ? RetLen + (256 * 1024) : SnapSize * 2;
+            if(SnapSize > 64 * 1024 * 1024)
+                break;
+            continue;
+        }
+        if(NT_SUCCESS(Status))
+        {
+            PAD_HANDLE_INFO* Info = (PAD_HANDLE_INFO*)Snap;
+            for(SIZE_T j = 0; j < sizeof(Info->HeaderPad); j++)
+            {
+                if(Info->HeaderPad[j] != Sentinel)
+                {
+                    printf("SystemHandleInformation header padding clobbered at +%zu: 0x%02X\n",
+                           sizeof(ULONG) + j, Info->HeaderPad[j]);
+                    Detected = true;
+                    break;
+                }
+            }
+            const ULONG CheckCount = Info->NumberOfHandles < 64 ? Info->NumberOfHandles : 64;
+            bool EntryPadReported = false;
+            for(ULONG i = 0; i < CheckCount && !EntryPadReported; i++)
+            {
+                for(SIZE_T j = 0; j < sizeof(Info->Handles[i].TrailingPad); j++)
+                {
+                    if(Info->Handles[i].TrailingPad[j] != Sentinel)
+                    {
+                        printf("SystemHandleInformation entry %u padding clobbered: 0x%02X\n",
+                               i, Info->Handles[i].TrailingPad[j]);
+                        Detected = true;
+                        EntryPadReported = true;
+                        break;
+                    }
+                }
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, Snap);
+        break;
+    }
+#endif
+
+    return Detected;
+}
+
 int main(int argc, char* argv[])
 {
     if(argc == 3 && strcmp(argv[1], "--check-device") == 0)
@@ -2303,13 +2452,14 @@ int main(int argc, char* argv[])
         const bool DebugObjHighWater = CheckDebugObjectHighWaterContract();
         const bool QueryToctou = CheckQueryToctouContract();
         const bool GetContextFlagsRace = CheckGetContextFlagsRaceContract();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d QueryToctou=%d CtxFlagsRace=%d\n",
+        const bool PaddingPreserved = CheckPaddingPreservationContract();
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d QueryToctou=%d CtxFlagsRace=%d Padding=%d\n",
                ProcessDebugObject, ProcessDebugFlags, ThreadHide, ContextContracts,
                ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg,
-               DebugObjHighWater, QueryToctou, GetContextFlagsRace);
+               DebugObjHighWater, QueryToctou, GetContextFlagsRace, PaddingPreserved);
         return ProcessDebugObject || ProcessDebugFlags || ThreadHide || ContextContracts ||
                ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg ||
-               DebugObjHighWater || QueryToctou || GetContextFlagsRace
+               DebugObjHighWater || QueryToctou || GetContextFlagsRace || PaddingPreserved
                ? 1 : 0;
     }
 
@@ -2342,6 +2492,7 @@ int main(int argc, char* argv[])
         printf("GetContextFlagsRace: %d\n", CheckGetContextFlagsRaceContract());
         printf("DebugObjectHighWater: %d\n", CheckDebugObjectHighWaterContract());
         printf("QueryToctou: %d\n", CheckQueryToctouContract());
+        printf("PaddingPreservation: %d\n", CheckPaddingPreservationContract());
         printf("ThreadHideContract: %d\n", CheckThreadHideFromDebuggerContract());
         puts("");
         if(argc > 1)

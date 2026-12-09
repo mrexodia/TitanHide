@@ -1632,6 +1632,20 @@ static NTSTATUS QueryAndFilterDebugObjectHandlesKernel(
         return STATUS_SUCCESS;
 
     *OutHandled = true;
+    __try
+    {
+        // Seed the kernel buffer from the caller's own output buffer so no
+        // uninitialized paged-pool bytes are ever disclosed and untouched
+        // struct/alignment padding bytes remain preserved verbatim.
+        ProbeForRead(SystemInformation, SystemInformationLength, 1);
+        RtlCopyMemory(KernelBuffer, SystemInformation, SystemInformationLength);
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ExFreePoolWithTag(KernelBuffer, 'hSyT');
+        return GetExceptionCode();
+    }
+
     ULONG KernelReturnLength = 0;
     NTSTATUS Status = Undocumented::ZwQuerySystemInformation(
                           SystemInformationClass,
@@ -2168,6 +2182,20 @@ static NTSTATUS QueryObjectDebugFilteredKernel(
         return STATUS_SUCCESS;
 
     *OutHandled = true;
+    __try
+    {
+        // Seed the kernel buffer from the caller's own output buffer so no
+        // uninitialized paged-pool bytes are ever disclosed and untouched
+        // header/alignment gap bytes remain preserved verbatim.
+        ProbeForRead(ObjectInformation, ObjectInformationLength, 1);
+        RtlCopyMemory(KernelBuffer, ObjectInformation, ObjectInformationLength);
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ExFreePoolWithTag(KernelBuffer, 'qObT');
+        return GetExceptionCode();
+    }
+
     ULONG KernelReturnLength = 0;
     NTSTATUS Status = ZwQueryObject(
                           QueryHandle,
