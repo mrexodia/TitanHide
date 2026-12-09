@@ -1741,6 +1741,119 @@ bool CheckNtClose()
     return false;
 }
 
+bool CheckDebugObjectHighWaterContract()
+{
+    typedef NTSTATUS(NTAPI * pNtCreateDebugObject)(PHANDLE, ULONG, PTEST_OBJECT_ATTRIBUTES, ULONG);
+    typedef NTSTATUS(NTAPI * pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    pNtCreateDebugObject NtCDO = (pNtCreateDebugObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtCreateDebugObject");
+    pNtQueryObject NtQO = (pNtQueryObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQueryObject");
+    if(NtCDO == nullptr || NtQO == nullptr)
+        return false;
+
+    ULONG BaseHighObj = 0;
+    ULONG BaseHighHnd = 0;
+    ULONG TypesSize = 0;
+    NTSTATUS Status = NtQO(nullptr, ObjectTypesInformation, &TypesSize, sizeof(TypesSize), &TypesSize);
+    if(Status == (NTSTATUS)0xC0000004L && TypesSize != 0)
+    {
+        const ULONG AllocSize = TypesSize + 0x10000;
+        OBJECT_ALL_INFORMATION* All =
+            (OBJECT_ALL_INFORMATION*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, AllocSize);
+        if(All != nullptr)
+        {
+            ULONG ActualLen = 0;
+            if(NT_SUCCESS(NtQO(nullptr, ObjectTypesInformation, All, AllocSize, &ActualLen)))
+            {
+                unsigned char* Loc = (unsigned char*)All->ObjectTypeInformation;
+                const wchar_t DebugObjName[] = L"DebugObject";
+                const USHORT DebugObjLen = sizeof(DebugObjName) - sizeof(wchar_t);
+                for(ULONG i = 0; i < All->NumberOfObjects; i++)
+                {
+                    OBJECT_TYPE_INFORMATION* Type = (OBJECT_TYPE_INFORMATION*)Loc;
+                    if(Type->TypeName.Length == DebugObjLen &&
+                            memcmp(Type->TypeName.Buffer, DebugObjName, DebugObjLen) == 0)
+                    {
+                        BaseHighObj = Type->HighWaterNumberOfObjects;
+                        BaseHighHnd = Type->HighWaterNumberOfHandles;
+                        break;
+                    }
+                    Loc = (unsigned char*)Type->TypeName.Buffer + Type->TypeName.MaximumLength;
+                    Loc = (unsigned char*)(((ULONG_PTR)Loc + sizeof(void*) - 1) &
+                                           -(LONG_PTR)sizeof(void*));
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, All);
+        }
+    }
+
+    // Create enough simultaneous DebugObjects and handles to exceed any prior
+    // high-water mark so Total and HighWater must match on native Windows.
+    const ULONG TargetObjects = BaseHighObj + 2;
+    const ULONG TargetHandles = (BaseHighHnd + 2) > TargetObjects ? (BaseHighHnd + 2) : TargetObjects;
+    if(TargetObjects > 64 || TargetHandles > 64)
+        return false;
+
+    HANDLE Objects[64] = {};
+    HANDLE ExtraHandles[64] = {};
+    ULONG CreatedObjects = 0;
+    ULONG CreatedExtraHandles = 0;
+    TEST_OBJECT_ATTRIBUTES ObjAttr = { sizeof(TEST_OBJECT_ATTRIBUTES) };
+    for(ULONG i = 0; i < TargetObjects; i++)
+    {
+        if(!NT_SUCCESS(NtCDO(&Objects[i], 0x000F000F, &ObjAttr, 0)) || Objects[i] == nullptr)
+            break;
+        CreatedObjects++;
+    }
+    if(CreatedObjects > 0)
+    {
+        for(ULONG i = CreatedObjects; i < TargetHandles; i++)
+        {
+            if(!DuplicateHandle(GetCurrentProcess(), Objects[0],
+                                GetCurrentProcess(), &ExtraHandles[CreatedExtraHandles],
+                                0, FALSE, DUPLICATE_SAME_ACCESS))
+            {
+                break;
+            }
+            CreatedExtraHandles++;
+        }
+    }
+
+    bool Detected = false;
+    if(CreatedObjects == TargetObjects && CreatedObjects + CreatedExtraHandles == TargetHandles)
+    {
+        ULONG RequiredLength = 0;
+        Status = NtQO(Objects[0], ObjectTypeInformation, nullptr, 0, &RequiredLength);
+        if(Status == (NTSTATUS)0xC0000004L && RequiredLength >= sizeof(OBJECT_TYPE_INFORMATION))
+        {
+            OBJECT_TYPE_INFORMATION* Info =
+                (OBJECT_TYPE_INFORMATION*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, RequiredLength);
+            if(Info != nullptr)
+            {
+                if(NT_SUCCESS(NtQO(Objects[0], ObjectTypeInformation, Info, RequiredLength, nullptr)))
+                {
+                    if(Info->HighWaterNumberOfObjects != Info->TotalNumberOfObjects ||
+                            Info->HighWaterNumberOfHandles != Info->TotalNumberOfHandles)
+                    {
+                        printf("DebugObject HighWater mismatch: Total=%u/%u HighWater=%u/%u\n",
+                               Info->TotalNumberOfObjects, Info->TotalNumberOfHandles,
+                               Info->HighWaterNumberOfObjects, Info->HighWaterNumberOfHandles);
+                        Detected = true;
+                    }
+                }
+                HeapFree(GetProcessHeap(), 0, Info);
+            }
+        }
+    }
+
+    for(ULONG i = 0; i < CreatedExtraHandles; i++)
+        CloseHandle(ExtraHandles[i]);
+    for(ULONG i = 0; i < CreatedObjects; i++)
+        CloseHandle(Objects[i]);
+    return Detected;
+}
+
 int main(int argc, char* argv[])
 {
     if(argc == 3 && strcmp(argv[1], "--check-device") == 0)
@@ -1769,11 +1882,14 @@ int main(int argc, char* argv[])
         const bool SystemHandleDebugObj = CheckSystemHandleDebugObjectContract();
         const bool HandleTracingClose = CheckHandleTracingAndCloseContract();
         const bool SystemKernelDbg = CheckSystemKernelDebuggerContracts();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d\n",
+        const bool DebugObjHighWater = CheckDebugObjectHighWaterContract();
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d\n",
                ProcessDebugObject, ProcessDebugFlags, ThreadHide, ContextContracts,
-               ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg);
+               ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg,
+               DebugObjHighWater);
         return ProcessDebugObject || ProcessDebugFlags || ThreadHide || ContextContracts ||
-               ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg
+               ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg ||
+               DebugObjHighWater
                ? 1 : 0;
     }
 
@@ -1803,6 +1919,7 @@ int main(int argc, char* argv[])
         printf("CheckNtClose: %d\n", CheckNtClose());
         printf("HandleTracingAndClose: %d\n", CheckHandleTracingAndCloseContract());
         printf("ContextContracts: %d\n", CheckGetContextFailureContract());
+        printf("DebugObjectHighWater: %d\n", CheckDebugObjectHighWaterContract());
         printf("ThreadHideContract: %d\n", CheckThreadHideFromDebuggerContract());
         puts("");
         if(argc > 1)

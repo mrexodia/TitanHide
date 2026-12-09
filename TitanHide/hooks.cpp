@@ -1838,6 +1838,18 @@ static void RemoveDebugObjectContribution(
         TypeInformation->TotalNumberOfHandles > Contribution->Handles
         ? TypeInformation->TotalNumberOfHandles - Contribution->Handles
         : 0;
+    TypeInformation->HighWaterNumberOfObjects =
+        TypeInformation->HighWaterNumberOfObjects > Contribution->Objects
+        ? TypeInformation->HighWaterNumberOfObjects - Contribution->Objects
+        : 0;
+    if(TypeInformation->HighWaterNumberOfObjects < TypeInformation->TotalNumberOfObjects)
+        TypeInformation->HighWaterNumberOfObjects = TypeInformation->TotalNumberOfObjects;
+    TypeInformation->HighWaterNumberOfHandles =
+        TypeInformation->HighWaterNumberOfHandles > Contribution->Handles
+        ? TypeInformation->HighWaterNumberOfHandles - Contribution->Handles
+        : 0;
+    if(TypeInformation->HighWaterNumberOfHandles < TypeInformation->TotalNumberOfHandles)
+        TypeInformation->HighWaterNumberOfHandles = TypeInformation->TotalNumberOfHandles;
 }
 
 static NTSTATUS NTAPI HookNtQueryObject(
