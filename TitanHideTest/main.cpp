@@ -1810,6 +1810,19 @@ static DWORD WINAPI WatchHandleExToctouProc(PVOID Parameter)
     return 0;
 }
 
+static DWORD WINAPI WatchContextFlagsRaceProc(PVOID Parameter)
+{
+    TOCTOU_WATCH_CONTEXT* Ctx = (TOCTOU_WATCH_CONTEXT*)Parameter;
+    volatile DWORD* FlagsPtr = (volatile DWORD*)((unsigned char*)Ctx->Buffer + Ctx->Offset1);
+    InterlockedExchange(&Ctx->Ready, 1);
+    while(InterlockedCompareExchange(&Ctx->Running, 1, 1) != 0)
+    {
+        if((*FlagsPtr & 0x10) == 0)
+            InterlockedIncrement(&Ctx->Detected);
+    }
+    return 0;
+}
+
 bool CheckDebugObjectHighWaterContract()
 {
     typedef NTSTATUS(NTAPI * pNtCreateDebugObject)(PHANDLE, ULONG, PTEST_OBJECT_ATTRIBUTES, ULONG);
@@ -2151,6 +2164,45 @@ bool CheckQueryToctouContract()
     return Detected;
 }
 
+bool CheckGetContextFlagsRaceContract()
+{
+    typedef NTSTATUS(NTAPI * NT_GET_CONTEXT_THREAD)(HANDLE, PCONTEXT);
+    NT_GET_CONTEXT_THREAD NtGCT = (NT_GET_CONTEXT_THREAD)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtGetContextThread");
+    if(NtGCT == nullptr)
+        return false;
+
+    __declspec(align(16)) CONTEXT Context;
+    memset(&Context, 0, sizeof(Context));
+    Context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+
+    TOCTOU_WATCH_CONTEXT Watch = {};
+    Watch.Running = 1;
+    Watch.Buffer = &Context;
+    Watch.Offset1 = FIELD_OFFSET(CONTEXT, ContextFlags);
+
+    HANDLE Watcher = CreateThread(nullptr, 0, WatchContextFlagsRaceProc, &Watch, 0, nullptr);
+    if(Watcher == nullptr)
+        return false;
+
+    while(InterlockedCompareExchange(&Watch.Ready, 0, 0) == 0)
+        SwitchToThread();
+
+    for(ULONG i = 0; i < 20000 && InterlockedCompareExchange(&Watch.Detected, 0, 0) == 0; i++)
+        NtGCT(GetCurrentThread(), &Context);
+
+    InterlockedExchange(&Watch.Running, 0);
+    WaitForSingleObject(Watcher, INFINITE);
+    CloseHandle(Watcher);
+
+    if(Watch.Detected != 0)
+    {
+        printf("NtGetContextThread in-place ContextFlags flip detected (%ld hits)\n", Watch.Detected);
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, char* argv[])
 {
     if(argc == 3 && strcmp(argv[1], "--check-device") == 0)
@@ -2181,13 +2233,14 @@ int main(int argc, char* argv[])
         const bool SystemKernelDbg = CheckSystemKernelDebuggerContracts();
         const bool DebugObjHighWater = CheckDebugObjectHighWaterContract();
         const bool QueryToctou = CheckQueryToctouContract();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d QueryToctou=%d\n",
+        const bool GetContextFlagsRace = CheckGetContextFlagsRaceContract();
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d QueryToctou=%d CtxFlagsRace=%d\n",
                ProcessDebugObject, ProcessDebugFlags, ThreadHide, ContextContracts,
                ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg,
-               DebugObjHighWater, QueryToctou);
+               DebugObjHighWater, QueryToctou, GetContextFlagsRace);
         return ProcessDebugObject || ProcessDebugFlags || ThreadHide || ContextContracts ||
                ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg ||
-               DebugObjHighWater || QueryToctou
+               DebugObjHighWater || QueryToctou || GetContextFlagsRace
                ? 1 : 0;
     }
 
@@ -2217,6 +2270,7 @@ int main(int argc, char* argv[])
         printf("CheckNtClose: %d\n", CheckNtClose());
         printf("HandleTracingAndClose: %d\n", CheckHandleTracingAndCloseContract());
         printf("ContextContracts: %d\n", CheckGetContextFailureContract());
+        printf("GetContextFlagsRace: %d\n", CheckGetContextFlagsRaceContract());
         printf("DebugObjectHighWater: %d\n", CheckDebugObjectHighWaterContract());
         printf("QueryToctou: %d\n", CheckQueryToctouContract());
         printf("ThreadHideContract: %d\n", CheckThreadHideFromDebuggerContract());

@@ -816,123 +816,6 @@ static void RegisterCreatedVirtualThreadHide(
         Undocumented::NtResumeThread(CreatedThreadHandle, nullptr);
 }
 
-static NTSTATUS NTAPI HookNtQueryInformationThread(
-    IN HANDLE ThreadHandle,
-    IN THREADINFOCLASS ThreadInformationClass,
-    IN OUT PVOID ThreadInformation,
-    IN ULONG ThreadInformationLength,
-    OUT PULONG ReturnLength OPTIONAL)
-{
-    if(ExGetPreviousMode() == KernelMode)
-        return Undocumented::NtQueryInformationThread(
-                   ThreadHandle,
-                   ThreadInformationClass,
-                   ThreadInformation,
-                   ThreadInformationLength,
-                   ReturnLength);
-
-    ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-
-#ifdef _WIN64 // ThreadWow64Context returns STATUS_INVALID_INFO_CLASS on x86, and STATUS_INVALID_PARAMETER if PreviousMode is kernel
-    if(ThreadInformationClass == ThreadWow64Context &&
-            ThreadInformation != nullptr &&
-            ThreadInformationLength == sizeof(WOW64_CONTEXT) &&
-            Hider::IsHidden(pid, HideNtGetContextThread) &&
-            Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtGetContextThread))
-    {
-        PWOW64_CONTEXT Wow64Context = (PWOW64_CONTEXT)ThreadInformation;
-        ULONG OriginalContextFlags = 0;
-        bool ContextFlagsModified = false;
-        bool DebugRegistersRequested = false;
-
-        Log("NtGetContextThread by %d\r\n", pid);
-
-        __try
-        {
-            ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
-            OriginalContextFlags = Wow64Context->ContextFlags;
-            Wow64Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
-            ContextFlagsModified = true;
-            DebugRegistersRequested = Wow64Context->ContextFlags != OriginalContextFlags;
-        }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            NOTHING;
-        }
-
-        const NTSTATUS Status = Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
-
-        if(ContextFlagsModified)
-        {
-            __try
-            {
-                ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
-                Wow64Context->ContextFlags = OriginalContextFlags;
-
-                // If debug registers were requested successfully, return virtualized
-                // guest debug registers (or zero if none were set by the process).
-                if(NT_SUCCESS(Status) && DebugRegistersRequested)
-                {
-                    VIRTUAL_DEBUG_REGISTERS VirtualDrs;
-                    QueryVirtualDebugRegistersForHandle(ThreadHandle, &VirtualDrs);
-                    Wow64Context->Dr0 = (ULONG)VirtualDrs.Dr0;
-                    Wow64Context->Dr1 = (ULONG)VirtualDrs.Dr1;
-                    Wow64Context->Dr2 = (ULONG)VirtualDrs.Dr2;
-                    Wow64Context->Dr3 = (ULONG)VirtualDrs.Dr3;
-                    Wow64Context->Dr6 = (ULONG)VirtualDrs.Dr6;
-                    Wow64Context->Dr7 = (ULONG)VirtualDrs.Dr7;
-                }
-            }
-            __except(EXCEPTION_EXECUTE_HANDLER)
-            {
-                NOTHING;
-            }
-        }
-
-        return Status;
-    }
-#endif
-
-    // Call the original function now, since querying ThreadHideFromDebugger may fail with STATUS_INVALID_INFO_CLASS (if we are on XP/2003)
-    NTSTATUS Status = Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
-
-    if(NT_SUCCESS(Status) &&
-            ThreadInformationClass == ThreadHideFromDebugger)
-    {
-        PETHREAD Thread = nullptr;
-        NTSTATUS ReferenceStatus = ObReferenceObjectByHandle(
-                                       ThreadHandle,
-                                       0,
-                                       *PsThreadType,
-                                       ExGetPreviousMode(),
-                                       (PVOID*)&Thread,
-                                       nullptr);
-        if(NT_SUCCESS(ReferenceStatus))
-        {
-            const bool VirtuallyHidden = HasVirtualThreadHide(Thread);
-            ObDereferenceObject(Thread);
-
-            if(VirtuallyHidden)
-            {
-                __try
-                {
-                    BACKUP_RETURNLENGTH();
-                    ProbeForWrite(ThreadInformation, sizeof(BOOLEAN), 1);
-                    Log("NtQueryInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
-                    *(BOOLEAN*)ThreadInformation = TRUE;
-                    RESTORE_RETURNLENGTH();
-                }
-                __except(EXCEPTION_EXECUTE_HANDLER)
-                {
-                    Status = GetExceptionCode();
-                }
-            }
-        }
-    }
-
-    return Status;
-}
-
 enum STRIPPED_CONTEXT_COPY_RESULT
 {
     StrippedContextCopySucceeded,
@@ -953,11 +836,20 @@ static STRIPPED_CONTEXT_COPY_RESULT AllocateStrippedContextCopy(
     IN ULONG OriginalContextFlags,
     OUT PVOID* OutAllocation,
     OUT PVOID* OutCopiedContext,
-    OUT NTSTATUS* OutStatus)
+    OUT NTSTATUS* OutStatus,
+    OUT PVOID* OutCopySource = nullptr,
+    OUT PVOID* OutCopiedBase = nullptr,
+    OUT SIZE_T* OutCopyLength = nullptr)
 {
     *OutAllocation = nullptr;
     *OutCopiedContext = nullptr;
     *OutStatus = STATUS_UNSUCCESSFUL;
+    if(OutCopySource != nullptr)
+        *OutCopySource = nullptr;
+    if(OutCopiedBase != nullptr)
+        *OutCopiedBase = nullptr;
+    if(OutCopyLength != nullptr)
+        *OutCopyLength = 0;
 
     PUCHAR CopySource = (PUCHAR)Context;
     SIZE_T CopyLength = ContextSize;
@@ -1039,6 +931,12 @@ static STRIPPED_CONTEXT_COPY_RESULT AllocateStrippedContextCopy(
         *OutAllocation = UserAllocation;
         *OutCopiedContext = CopiedContext;
         *OutStatus = STATUS_SUCCESS;
+        if(OutCopySource != nullptr)
+            *OutCopySource = CopySource;
+        if(OutCopiedBase != nullptr)
+            *OutCopiedBase = CopiedBase;
+        if(OutCopyLength != nullptr)
+            *OutCopyLength = CopyLength;
         return StrippedContextCopySucceeded;
     }
     __except(EXCEPTION_EXECUTE_HANDLER)
@@ -1048,6 +946,189 @@ static STRIPPED_CONTEXT_COPY_RESULT AllocateStrippedContextCopy(
         ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
         return StrippedContextCopyFaulted;
     }
+}
+
+static NTSTATUS NTAPI HookNtQueryInformationThread(
+    IN HANDLE ThreadHandle,
+    IN THREADINFOCLASS ThreadInformationClass,
+    IN OUT PVOID ThreadInformation,
+    IN ULONG ThreadInformationLength,
+    OUT PULONG ReturnLength OPTIONAL)
+{
+    if(ExGetPreviousMode() == KernelMode)
+        return Undocumented::NtQueryInformationThread(
+                   ThreadHandle,
+                   ThreadInformationClass,
+                   ThreadInformation,
+                   ThreadInformationLength,
+                   ReturnLength);
+
+    ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+
+#ifdef _WIN64 // ThreadWow64Context returns STATUS_INVALID_INFO_CLASS on x86, and STATUS_INVALID_PARAMETER if PreviousMode is kernel
+    if(ThreadInformationClass == ThreadWow64Context &&
+            ThreadInformation != nullptr &&
+            ThreadInformationLength == sizeof(WOW64_CONTEXT) &&
+            Hider::IsHidden(pid, HideNtGetContextThread) &&
+            Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtGetContextThread))
+    {
+        PWOW64_CONTEXT Wow64Context = (PWOW64_CONTEXT)ThreadInformation;
+        if(((ULONG_PTR)Wow64Context & (TYPE_ALIGNMENT(WOW64_CONTEXT) - 1)) != 0)
+            return Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+
+        ULONG OriginalContextFlags = 0;
+        __try
+        {
+            ProbeForRead(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+            OriginalContextFlags = Wow64Context->ContextFlags;
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            return Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+        }
+
+        if((OriginalContextFlags & 0x10) == 0)
+            return Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+
+        Log("NtGetContextThread by %d\r\n", pid);
+
+        PVOID UserAllocation = nullptr;
+        PVOID CopiedContext = nullptr;
+        PVOID CopySource = nullptr;
+        PVOID CopiedBase = nullptr;
+        SIZE_T CopyLength = 0;
+        NTSTATUS CopyStatus = STATUS_UNSUCCESSFUL;
+        const STRIPPED_CONTEXT_COPY_RESULT CopyResult =
+            AllocateStrippedContextCopy(Wow64Context,
+                                        sizeof(WOW64_CONTEXT),
+                                        FIELD_OFFSET(WOW64_CONTEXT, ContextFlags),
+                                        OriginalContextFlags,
+                                        &UserAllocation,
+                                        &CopiedContext,
+                                        &CopyStatus,
+                                        &CopySource,
+                                        &CopiedBase,
+                                        &CopyLength);
+        if(CopyResult == StrippedContextCopyPassthrough)
+            return Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+        if(CopyResult == StrippedContextCopyFaulted)
+            return CopyStatus;
+        if(CopyResult == StrippedContextCopySucceeded)
+        {
+            NTSTATUS Status = Undocumented::NtQueryInformationThread(
+                                  ThreadHandle,
+                                  ThreadInformationClass,
+                                  CopiedContext,
+                                  ThreadInformationLength,
+                                  ReturnLength);
+            if(NT_SUCCESS(Status))
+            {
+                VIRTUAL_DEBUG_REGISTERS VirtualDrs;
+                QueryVirtualDebugRegistersForHandle(ThreadHandle, &VirtualDrs);
+                __try
+                {
+                    PWOW64_CONTEXT OutWow64 = (PWOW64_CONTEXT)CopiedContext;
+                    OutWow64->ContextFlags = OriginalContextFlags;
+                    OutWow64->Dr0 = (ULONG)VirtualDrs.Dr0;
+                    OutWow64->Dr1 = (ULONG)VirtualDrs.Dr1;
+                    OutWow64->Dr2 = (ULONG)VirtualDrs.Dr2;
+                    OutWow64->Dr3 = (ULONG)VirtualDrs.Dr3;
+                    OutWow64->Dr6 = (ULONG)VirtualDrs.Dr6;
+                    OutWow64->Dr7 = (ULONG)VirtualDrs.Dr7;
+
+                    ProbeForWrite(CopySource, CopyLength, 1);
+                    RtlCopyMemory(CopySource, CopiedBase, CopyLength);
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    Status = GetExceptionCode();
+                }
+            }
+            SIZE_T RegionSize = 0;
+            ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
+            return Status;
+        }
+
+        bool ContextFlagsModified = false;
+        __try
+        {
+            ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+            Wow64Context->ContextFlags = OriginalContextFlags & ~0x10;
+            ContextFlagsModified = true;
+        }
+        __except(EXCEPTION_EXECUTE_HANDLER)
+        {
+            NOTHING;
+        }
+
+        const NTSTATUS Status = Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+
+        if(ContextFlagsModified)
+        {
+            __try
+            {
+                ProbeForWrite(&Wow64Context->ContextFlags, sizeof(ULONG), 1);
+                Wow64Context->ContextFlags = OriginalContextFlags;
+                if(NT_SUCCESS(Status))
+                {
+                    VIRTUAL_DEBUG_REGISTERS VirtualDrs;
+                    QueryVirtualDebugRegistersForHandle(ThreadHandle, &VirtualDrs);
+                    Wow64Context->Dr0 = (ULONG)VirtualDrs.Dr0;
+                    Wow64Context->Dr1 = (ULONG)VirtualDrs.Dr1;
+                    Wow64Context->Dr2 = (ULONG)VirtualDrs.Dr2;
+                    Wow64Context->Dr3 = (ULONG)VirtualDrs.Dr3;
+                    Wow64Context->Dr6 = (ULONG)VirtualDrs.Dr6;
+                    Wow64Context->Dr7 = (ULONG)VirtualDrs.Dr7;
+                }
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                NOTHING;
+            }
+        }
+
+        return Status;
+    }
+#endif
+
+    // Call the original function now, since querying ThreadHideFromDebugger may fail with STATUS_INVALID_INFO_CLASS (if we are on XP/2003)
+    NTSTATUS Status = Undocumented::NtQueryInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
+
+    if(NT_SUCCESS(Status) &&
+            ThreadInformationClass == ThreadHideFromDebugger)
+    {
+        PETHREAD Thread = nullptr;
+        NTSTATUS ReferenceStatus = ObReferenceObjectByHandle(
+                                       ThreadHandle,
+                                       0,
+                                       *PsThreadType,
+                                       ExGetPreviousMode(),
+                                       (PVOID*)&Thread,
+                                       nullptr);
+        if(NT_SUCCESS(ReferenceStatus))
+        {
+            const bool VirtuallyHidden = HasVirtualThreadHide(Thread);
+            ObDereferenceObject(Thread);
+
+            if(VirtuallyHidden)
+            {
+                __try
+                {
+                    BACKUP_RETURNLENGTH();
+                    ProbeForWrite(ThreadInformation, sizeof(BOOLEAN), 1);
+                    Log("NtQueryInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
+                    *(BOOLEAN*)ThreadInformation = TRUE;
+                    RESTORE_RETURNLENGTH();
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    Status = GetExceptionCode();
+                }
+            }
+        }
+    }
+
+    return Status;
 }
 
 static NTSTATUS NTAPI HookNtSetInformationThread(
@@ -2588,31 +2669,109 @@ static NTSTATUS NTAPI HookNtGetContextThread(
 {
     KPROCESSOR_MODE PreviousMode = ExGetPreviousMode();
     ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-    bool IsHidden = PreviousMode != KernelMode &&
-                    Context != nullptr &&
-                    Hider::IsHidden(pid, HideNtGetContextThread) &&
-                    Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtGetContextThread);
-    ULONG OriginalContextFlags = 0;
-    bool ContextFlagsModified = false;
-    if(IsHidden)
+    if(PreviousMode == KernelMode ||
+            Context == nullptr ||
+            !Hider::IsHidden(pid, HideNtGetContextThread) ||
+            !Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideNtGetContextThread))
     {
-        __try
+        return Undocumented::NtGetContextThread(ThreadHandle, Context);
+    }
+
+    if(((ULONG_PTR)Context & (TYPE_ALIGNMENT(CONTEXT) - 1)) != 0)
+        return Undocumented::NtGetContextThread(ThreadHandle, Context);
+
+    ULONG OriginalContextFlags = 0;
+    __try
+    {
+        ProbeForRead(&Context->ContextFlags, sizeof(ULONG), 1);
+        OriginalContextFlags = Context->ContextFlags;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        return Undocumented::NtGetContextThread(ThreadHandle, Context);
+    }
+
+    if((OriginalContextFlags & 0x10) == 0)
+        return Undocumented::NtGetContextThread(ThreadHandle, Context);
+
+    Log("NtGetContextThread by %d\r\n", pid);
+
+    PVOID UserAllocation = nullptr;
+    PVOID CopiedContext = nullptr;
+    PVOID CopySource = nullptr;
+    PVOID CopiedBase = nullptr;
+    SIZE_T CopyLength = 0;
+    NTSTATUS CopyStatus = STATUS_UNSUCCESSFUL;
+    const STRIPPED_CONTEXT_COPY_RESULT CopyResult =
+        AllocateStrippedContextCopy(Context,
+                                    sizeof(CONTEXT),
+                                    FIELD_OFFSET(CONTEXT, ContextFlags),
+                                    OriginalContextFlags,
+                                    &UserAllocation,
+                                    &CopiedContext,
+                                    &CopyStatus,
+                                    &CopySource,
+                                    &CopiedBase,
+                                    &CopyLength);
+    if(CopyResult == StrippedContextCopyPassthrough)
+        return Undocumented::NtGetContextThread(ThreadHandle, Context);
+    if(CopyResult == StrippedContextCopyFaulted)
+        return CopyStatus;
+    if(CopyResult == StrippedContextCopySucceeded)
+    {
+        NTSTATUS Status = Undocumented::NtGetContextThread(ThreadHandle, (PCONTEXT)CopiedContext);
+        if(NT_SUCCESS(Status))
         {
-            ProbeForRead(&Context->ContextFlags, sizeof(ULONG), 1);
-            OriginalContextFlags = Context->ContextFlags;
-            if((OriginalContextFlags & 0x10) != 0)
+            VIRTUAL_DEBUG_REGISTERS VirtualDrs;
+            QueryVirtualDebugRegistersForHandle(ThreadHandle, &VirtualDrs);
+            __try
             {
-                Log("NtGetContextThread by %d\r\n", pid);
-                ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
-                Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
-                ContextFlagsModified = true;
+                PCONTEXT OutContext = (PCONTEXT)CopiedContext;
+                OutContext->ContextFlags = OriginalContextFlags;
+#ifdef _WIN64
+                OutContext->Dr0 = VirtualDrs.Dr0;
+                OutContext->Dr1 = VirtualDrs.Dr1;
+                OutContext->Dr2 = VirtualDrs.Dr2;
+                OutContext->Dr3 = VirtualDrs.Dr3;
+                OutContext->Dr6 = VirtualDrs.Dr6;
+                OutContext->Dr7 = VirtualDrs.Dr7;
+                OutContext->LastBranchToRip = 0;
+                OutContext->LastBranchFromRip = 0;
+                OutContext->LastExceptionToRip = 0;
+                OutContext->LastExceptionFromRip = 0;
+#else
+                OutContext->Dr0 = (ULONG)VirtualDrs.Dr0;
+                OutContext->Dr1 = (ULONG)VirtualDrs.Dr1;
+                OutContext->Dr2 = (ULONG)VirtualDrs.Dr2;
+                OutContext->Dr3 = (ULONG)VirtualDrs.Dr3;
+                OutContext->Dr6 = (ULONG)VirtualDrs.Dr6;
+                OutContext->Dr7 = (ULONG)VirtualDrs.Dr7;
+#endif
+                ProbeForWrite(CopySource, CopyLength, 1);
+                RtlCopyMemory(CopySource, CopiedBase, CopyLength);
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                Status = GetExceptionCode();
             }
         }
-        __except(EXCEPTION_EXECUTE_HANDLER)
-        {
-            ContextFlagsModified = false;
-        }
+        SIZE_T RegionSize = 0;
+        ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
+        return Status;
     }
+
+    bool ContextFlagsModified = false;
+    __try
+    {
+        ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
+        Context->ContextFlags = OriginalContextFlags & ~0x10;
+        ContextFlagsModified = true;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        ContextFlagsModified = false;
+    }
+
     NTSTATUS ret = Undocumented::NtGetContextThread(ThreadHandle, Context);
     if(ContextFlagsModified)
     {
