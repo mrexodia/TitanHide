@@ -84,7 +84,7 @@ NTSTATUS FindCrossThreadFlagsOffset(_Out_ PULONG Offset)
 #endif
           )
         {
-            Log("[TITANHIDE] FindCrossThreadFlagsOffset: unsupported OS!\r\n");
+            Log("FindCrossThreadFlagsOffset: unsupported OS!\r\n");
             return STATUS_NOT_SUPPORTED;
         }
 
@@ -171,13 +171,13 @@ NTSTATUS FindCrossThreadFlagsOffset(_Out_ PULONG Offset)
 
     if(MatchesFound != 1)
     {
-        Log("[TITANHIDE] Failed to find reliable match for CrossThreadFlags offset: wanted 1 match, found %u.\r\n", MatchesFound);
+        Log("Failed to find reliable match for CrossThreadFlags offset: wanted 1 match, found %u.\r\n", MatchesFound);
         Status = STATUS_NOT_FOUND;
         goto Exit;
     }
 
     *Offset = LastMatchFound;
-    Log("[TITANHIDE] Found CrossThreadFlags at offset +0x%04X. 'HideFromDebugger' will be stripped from running threads in target processes.\r\n", *Offset);
+    Log("Found CrossThreadFlags at offset +0x%04X. 'HideFromDebugger' will be stripped from running threads in target processes.\r\n", *Offset);
 
 Exit:
     if(Thread != nullptr)
@@ -257,7 +257,7 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
                                 if((InterlockedAnd(CrossThreadFlagsAddress, ~PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
                                 {
                                     NumThreadFlagsStripped++;
-                                    Log("[TITANHIDE] Stripped ThreadHideFromDebugger flag from PID %u, TID %u!\r\n",
+                                    Log("Stripped ThreadHideFromDebugger flag from PID %u, TID %u!\r\n",
                                         Pid, (ULONG)(ULONG_PTR)Entry->Threads[i].ClientId.UniqueThread);
                                 }
                             }
@@ -277,14 +277,14 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
 
     if(!Found)
     {
-        Log("[TITANHIDE] PID %u was not found in the process list!\r\n", Pid);
+        Log("PID %u was not found in the process list!\r\n", Pid);
     }
     else
     {
         if(NumThreadFlagsStripped == 0)
-            Log("[TITANHIDE] PID %u does not have any threads with the ThreadHideFromDebugger flag set.\r\n", Pid);
+            Log("PID %u does not have any threads with the ThreadHideFromDebugger flag set.\r\n", Pid);
         else
-            Log("[TITANHIDE] Stripped ThreadHideFromDebugger flag from %u threads in PID %u!\r\n", NumThreadFlagsStripped, Pid);
+            Log("Stripped ThreadHideFromDebugger flag from %u threads in PID %u!\r\n", NumThreadFlagsStripped, Pid);
     }
 
     Status = Found ? STATUS_SUCCESS : STATUS_NOT_FOUND;

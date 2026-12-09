@@ -56,7 +56,13 @@ bcdedit /set testsigning on
 3. Run the command `sc start TitanHide` to start the TitanHide service.
 4. Run the command `sc query TitanHide` to check if TitanHide is running.
 
-To check if TitanHide is working correctly, use [DebugView](https://technet.microsoft.com/en-us/sysinternals/debugview.aspx) or check `C:\TitanHide.log`.
+To check if TitanHide is working correctly, use [DebugView](https://technet.microsoft.com/en-us/sysinternals/debugview.aspx) (Debug builds) or enable file logging via the service registry key (`HKLM\SYSTEM\CurrentControlSet\Services\<ServiceName>`):
+
+```sh
+reg add HKLM\SYSTEM\CurrentControlSet\Services\TitanHide /v LogEnabled /t REG_DWORD /d 1 /f
+```
+
+File logging is disabled by default. When `LogEnabled` is non-zero, logs are written to `C:\<ServiceName>.log` with `[<ServiceName>]` prefixes, or to a custom path if `LogPath` (`REG_SZ`, e.g. `C:\Logs\driver.log` or `\??\C:\Logs\driver.log`) is set under the same service key.
 
 ## Hiding
 

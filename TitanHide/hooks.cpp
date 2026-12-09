@@ -845,7 +845,7 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
         bool ContextFlagsModified = false;
         bool DebugRegistersRequested = false;
 
-        Log("[TITANHIDE] NtGetContextThread by %d\r\n", pid);
+        Log("NtGetContextThread by %d\r\n", pid);
 
         __try
         {
@@ -918,7 +918,7 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
                 {
                     BACKUP_RETURNLENGTH();
                     ProbeForWrite(ThreadInformation, sizeof(BOOLEAN), 1);
-                    Log("[TITANHIDE] NtQueryInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
+                    Log("NtQueryInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
                     *(BOOLEAN*)ThreadInformation = TRUE;
                     RESTORE_RETURNLENGTH();
                 }
@@ -1071,7 +1071,7 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
         if(Hider::IsHidden(pid, HideThreadHideFromDebugger) &&
                 Hider::IsHidden(Misc::GetProcessIDFromThreadHandle(ThreadHandle), HideThreadHideFromDebugger))
         {
-            Log("[TITANHIDE] NtSetInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
+            Log("NtSetInformationThread(ThreadHideFromDebugger) by %d\r\n", pid);
             PETHREAD Thread;
             NTSTATUS status = ObReferenceObjectByHandle(ThreadHandle,
                               THREAD_SET_INFORMATION,
@@ -1115,7 +1115,7 @@ static NTSTATUS NTAPI HookNtSetInformationThread(
         if((OriginalContextFlags & 0x10) == 0)
             return Undocumented::NtSetInformationThread(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
 
-        Log("[TITANHIDE] NtSetContextThread by %d\r\n", pid);
+        Log("NtSetContextThread by %d\r\n", pid);
 
         PVOID UserAllocation = nullptr;
         PVOID CopiedContext = nullptr;
@@ -1271,7 +1271,7 @@ static NTSTATUS NTAPI HookNtClose(
                     !ShouldRaiseHandleCloseExceptions())
             {
                 // Return STATUS_HANDLE_NOT_CLOSABLE instead of raising an exception
-                Log("[TITANHIDE] NtClose(0x%p) (protected handle) by %d\r\n", Handle, pid);
+                Log("NtClose(0x%p) (protected handle) by %d\r\n", Handle, pid);
                 Status = STATUS_HANDLE_NOT_CLOSABLE;
             }
             else
@@ -1285,7 +1285,7 @@ static NTSTATUS NTAPI HookNtClose(
         }
         else
         {
-            Log("[TITANHIDE] NtClose(0x%p) by %d\r\n", Handle, pid);
+            Log("NtClose(0x%p) by %d\r\n", Handle, pid);
             Status = STATUS_INVALID_HANDLE;
         }
 
@@ -1556,7 +1556,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
                                              &KernelReturnLength);
             if(NT_SUCCESS(QueryStatus))
             {
-                Log("[TITANHIDE] %s by %d\r\n", LogName, pid);
+                Log("%s by %d\r\n", LogName, pid);
                 __try
                 {
                     ProbeForWrite(SystemInformation, ExpectedLength, 1);
@@ -1583,7 +1583,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
         {
             if(Hider::IsHidden(pid, HideSystemDebuggerInformation))
             {
-                Log("[TITANHIDE] SystemKernelDebuggingAllowed by %d\r\n", pid);
+                Log("SystemKernelDebuggingAllowed by %d\r\n", pid);
                 // Native status on Windows 10/11 when kernel debugging is not allowed.
                 return (NTSTATUS)0xC0430002L;
             }
@@ -1643,7 +1643,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
         {
             if (Hider::IsHidden(pid, HideSystemDebuggerInformation))
             {
-                Log("[TITANHIDE] SystemKernelDebuggerInformation by %d\r\n", pid);
+                Log("SystemKernelDebuggerInformation by %d\r\n", pid);
                 typedef struct _SYSTEM_KERNEL_DEBUGGER_INFORMATION
                 {
                     BOOLEAN DebuggerEnabled;
@@ -1670,7 +1670,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
         {
             if (Hider::IsHidden(pid, HideSystemDebuggerInformation))
             {
-                Log("[TITANHIDE] SystemKernelDebuggerInformationEx by %d\r\n", pid);
+                Log("SystemKernelDebuggerInformationEx by %d\r\n", pid);
                 typedef struct _SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX
                 {
                     BOOLEAN DebuggerAllowed;
@@ -1700,7 +1700,7 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
             if(SystemInformationLength >= sizeof(UCHAR) &&
                     Hider::IsHidden(pid, HideSystemDebuggerInformation))
             {
-                Log("[TITANHIDE] SystemKernelDebuggerFlags by %d\r\n", pid);
+                Log("SystemKernelDebuggerFlags by %d\r\n", pid);
                 __try
                 {
                     BACKUP_RETURNLENGTH();
@@ -1877,7 +1877,7 @@ static NTSTATUS NTAPI HookNtQueryObject(
                     if(QueryDebugObjectContribution(&Contribution))
                     {
                         BACKUP_RETURNLENGTH();
-                        Log("[TITANHIDE] DebugObject by %d\r\n", pid);
+                        Log("DebugObject by %d\r\n", pid);
                         RemoveDebugObjectContribution(type, &Contribution);
                         RESTORE_RETURNLENGTH();
                     }
@@ -1952,7 +1952,7 @@ static NTSTATUS NTAPI HookNtQueryObject(
                             {
                                 if(ARGUMENT_PRESENT(ReturnLength))
                                     ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
-                                Log("[TITANHIDE] DebugObject by %d\r\n", pid);
+                                Log("DebugObject by %d\r\n", pid);
                                 RemoveDebugObjectContribution(pObjectTypeInfo, &Contribution);
                                 RESTORE_RETURNLENGTH();
                             }
@@ -2104,7 +2104,7 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
         const ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
         if(Hider::IsHidden(pid, HideProcessDebugFlags))
         {
-            Log("[TITANHIDE] ProcessDebugFlags by %d\r\n", pid);
+            Log("ProcessDebugFlags by %d\r\n", pid);
             ULONG DebugFlags = Hider::GetDebugFlags(pid);
             return WriteFixedProcessQueryResult(
                        ProcessHandle,
@@ -2121,7 +2121,7 @@ static NTSTATUS NTAPI HookNtQueryInformationProcess(
         const ULONG pid = Misc::GetProcessIDFromProcessHandle(ProcessHandle);
         if(Hider::IsHidden(pid, HideProcessDebugPort))
         {
-            Log("[TITANHIDE] ProcessDebugPort by %d\r\n", pid);
+            Log("ProcessDebugPort by %d\r\n", pid);
             ULONG_PTR DebugPort = 0;
             return WriteFixedProcessQueryResult(
                        ProcessHandle,
@@ -2202,7 +2202,7 @@ static NTSTATUS NTAPI HookNtGetContextThread(
             OriginalContextFlags = Context->ContextFlags;
             if((OriginalContextFlags & 0x10) != 0)
             {
-                Log("[TITANHIDE] NtGetContextThread by %d\r\n", pid);
+                Log("NtGetContextThread by %d\r\n", pid);
                 ProbeForWrite(&Context->ContextFlags, sizeof(ULONG), 1);
                 Context->ContextFlags = OriginalContextFlags & ~0x10; //CONTEXT_DEBUG_REGISTERS ^ CONTEXT_AMD64/CONTEXT_i386
                 ContextFlagsModified = true;
@@ -2290,7 +2290,7 @@ static NTSTATUS NTAPI HookNtSetContextThread(
 
     //http://lifeinhex.com/dont-touch-this-writing-good-drivers-is-really-hard
     //http://lifeinhex.com/when-software-is-good-enough
-    Log("[TITANHIDE] NtSetContextThread by %d\r\n", pid);
+    Log("NtSetContextThread by %d\r\n", pid);
 
     PVOID UserAllocation = nullptr;
     PVOID CopiedContext = nullptr;
@@ -2387,7 +2387,7 @@ static NTSTATUS NTAPI HookNtSystemDebugControl(
     if(Command != SysDbgGetTriageDump && Command != SysDbgGetLiveKernelDump &&
             Hider::IsHidden(pid, HideNtSystemDebugControl))
     {
-        Log("[TITANHIDE] NtSystemDebugControl by %d\r\n", pid);
+        Log("NtSystemDebugControl by %d\r\n", pid);
         return STATUS_DEBUGGER_INACTIVE;
     }
     return Undocumented::NtSystemDebugControl(Command, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength, ReturnLength);
@@ -2448,7 +2448,7 @@ static NTSTATUS NTAPI HookNtCreateThreadEx(
             CreateFlags |= THREAD_CREATE_FLAGS_CREATE_SUSPENDED;
             ForceSuspended = true;
         }
-        Log("[TITANHIDE] NtCreateThreadEx with THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER by %u\r\n", pid);
+        Log("NtCreateThreadEx with THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER by %u\r\n", pid);
     }
 
     NTSTATUS Status = Undocumented::NtCreateThreadEx(

@@ -561,7 +561,7 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
 
     if(!SystemInfoBufferSize || SystemInfoBufferSize > MAXULONG / 2)
     {
-        Log("[TITANHIDE] ZwQuerySystemInformation (1) failed...\r\n");
+        Log("ZwQuerySystemInformation (1) failed...\r\n");
         return NULL;
     }
 
@@ -569,7 +569,7 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
 
     if(!pSystemInfoBuffer)
     {
-        Log("[TITANHIDE] ExAllocatePool failed...\r\n");
+        Log("ExAllocatePool failed...\r\n");
         return NULL;
     }
 
@@ -587,7 +587,7 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
             *pImageSize = pSystemInfoBuffer->Module[0].ImageSize;
     }
     else
-        Log("[TITANHIDE] ZwQuerySystemInformation (2) failed...\r\n");
+        Log("ZwQuerySystemInformation (2) failed...\r\n");
 
     ExFreePool(pSystemInfoBuffer);
 

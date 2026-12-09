@@ -133,7 +133,7 @@ bool Hider::ProcessData(PVOID Buffer, ULONG Size)
                 const NTSTATUS Status = UndoHideFromDebuggerInRunningThreads(HideInfo[i].Pid);
                 if(!NT_SUCCESS(Status))
                 {
-                    Log("[TITANHIDE] Failed to undo HideThreadHideFromDebugger in running threads! Status = 0x%08lX\n", Status);
+                    Log("Failed to undo HideThreadHideFromDebugger in running threads! Status = 0x%08lX\n", Status);
                 }
             }
         }

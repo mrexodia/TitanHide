@@ -17,7 +17,7 @@ NTSTATUS NTDLL::Initialize()
     if(KeGetCurrentIrql() != PASSIVE_LEVEL)
     {
 #ifdef _DEBUG
-        DbgPrint("[TITANHIDE] KeGetCurrentIrql != PASSIVE_LEVEL!\n");
+        DbgPrint("%sKeGetCurrentIrql != PASSIVE_LEVEL!\n", GetLogPrefix());
 #endif
         return STATUS_UNSUCCESSFUL;
     }
@@ -45,13 +45,13 @@ NTSTATUS NTDLL::Initialize()
                     StandardInformation.EndOfFile.LowPart > MaximumNtdllSize)
             {
                 NtStatus = STATUS_INVALID_IMAGE_FORMAT;
-                Log("[TITANHIDE] Invalid ntdll.dll file size.\r\n");
+                Log("Invalid ntdll.dll file size.\r\n");
                 ZwClose(FileHandle);
                 return NtStatus;
             }
 
             FileSize = StandardInformation.EndOfFile.LowPart;
-            Log("[TITANHIDE] FileSize of ntdll.dll is %08X!\r\n", StandardInformation.EndOfFile.LowPart);
+            Log("FileSize of ntdll.dll is %08X!\r\n", StandardInformation.EndOfFile.LowPart);
             FileData = (unsigned char*)RtlAllocateMemory(true, FileSize);
             if(FileData == nullptr)
             {
@@ -76,15 +76,15 @@ NTSTATUS NTDLL::Initialize()
                 FileSize = 0;
                 if(NT_SUCCESS(NtStatus))
                     NtStatus = STATUS_END_OF_FILE;
-                Log("[TITANHIDE] ZwReadFile failed with status %08X...\r\n", NtStatus);
+                Log("ZwReadFile failed with status %08X...\r\n", NtStatus);
             }
         }
         else
-            Log("[TITANHIDE] ZwQueryInformationFile failed with status %08X...\r\n", NtStatus);
+            Log("ZwQueryInformationFile failed with status %08X...\r\n", NtStatus);
         ZwClose(FileHandle);
     }
     else
-        Log("[TITANHIDE] ZwCreateFile failed with status %08X...\r\n", NtStatus);
+        Log("ZwCreateFile failed with status %08X...\r\n", NtStatus);
     return NtStatus;
 }
 
@@ -117,7 +117,7 @@ int NTDLL::GetExportSsdtIndex(const char* ExportName)
 
     if(SsdtOffset == -1)
     {
-        Log("[TITANHIDE] SSDT Offset for %s not found...\r\n", ExportName);
+        Log("SSDT Offset for %s not found...\r\n", ExportName);
     }
 
     return SsdtOffset;

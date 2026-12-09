@@ -13,7 +13,8 @@
 #define PRINTF_ATTR(FormatIndex, FirstToCheck)
 #endif
 
-void InitLog(const PUNICODE_STRING DriverName);
+void InitLog(const PUNICODE_STRING RegistryPath, const PUNICODE_STRING DriverName);
+const char* GetLogPrefix();
 PRINTF_ATTR(1, 2) void Log(const char* format, ...);
 
 #endif
