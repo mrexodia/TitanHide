@@ -1741,6 +1741,75 @@ bool CheckNtClose()
     return false;
 }
 
+struct TOCTOU_WATCH_CONTEXT
+{
+    volatile LONG Running;
+    volatile LONG Detected;
+    volatile LONG Ready;
+    PVOID Buffer;
+    SIZE_T Offset1;
+    SIZE_T Offset2;
+    ULONG MaxAllowed1;
+    ULONG MaxAllowed2;
+    ULONG MaxEntries;
+    USHORT DebugObjectTypeIndex;
+    ULONG SelfPid;
+};
+
+static DWORD WINAPI WatchTypeInfoToctouProc(PVOID Parameter)
+{
+    TOCTOU_WATCH_CONTEXT* Ctx = (TOCTOU_WATCH_CONTEXT*)Parameter;
+    InterlockedExchange(&Ctx->Ready, 1);
+    while(InterlockedCompareExchange(&Ctx->Running, 1, 1) != 0)
+    {
+        const ULONG Val1 = *(volatile ULONG*)((unsigned char*)Ctx->Buffer + Ctx->Offset1);
+        const ULONG Val2 = *(volatile ULONG*)((unsigned char*)Ctx->Buffer + Ctx->Offset2);
+        if(Val1 > Ctx->MaxAllowed1 || Val2 > Ctx->MaxAllowed2)
+            InterlockedIncrement(&Ctx->Detected);
+    }
+    return 0;
+}
+
+static DWORD WINAPI WatchHandleExToctouProc(PVOID Parameter)
+{
+    struct WATCH_HANDLE_ENTRY_EX
+    {
+        PVOID Object;
+        ULONG_PTR UniqueProcessId;
+        ULONG_PTR HandleValue;
+        ULONG GrantedAccess;
+        USHORT CreatorBackTraceIndex;
+        USHORT ObjectTypeIndex;
+        ULONG HandleAttributes;
+        ULONG Reserved;
+    };
+    struct WATCH_HANDLE_INFO_EX
+    {
+        ULONG_PTR NumberOfHandles;
+        ULONG_PTR Reserved;
+        WATCH_HANDLE_ENTRY_EX Handles[1];
+    };
+
+    TOCTOU_WATCH_CONTEXT* Ctx = (TOCTOU_WATCH_CONTEXT*)Parameter;
+    volatile WATCH_HANDLE_INFO_EX* Info = (volatile WATCH_HANDLE_INFO_EX*)Ctx->Buffer;
+    InterlockedExchange(&Ctx->Ready, 1);
+    while(InterlockedCompareExchange(&Ctx->Running, 1, 1) != 0)
+    {
+        ULONG_PTR Count = Info->NumberOfHandles;
+        if(Count > Ctx->MaxEntries)
+            Count = Ctx->MaxEntries;
+        for(ULONG_PTR i = 0; i < Count; i++)
+        {
+            if(Info->Handles[i].ObjectTypeIndex == Ctx->DebugObjectTypeIndex)
+            {
+                InterlockedIncrement(&Ctx->Detected);
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 bool CheckDebugObjectHighWaterContract()
 {
     typedef NTSTATUS(NTAPI * pNtCreateDebugObject)(PHANDLE, ULONG, PTEST_OBJECT_ATTRIBUTES, ULONG);
@@ -1854,6 +1923,234 @@ bool CheckDebugObjectHighWaterContract()
     return Detected;
 }
 
+bool CheckQueryToctouContract()
+{
+    typedef NTSTATUS(NTAPI * pNtCreateDebugObject)(PHANDLE, ULONG, PTEST_OBJECT_ATTRIBUTES, ULONG);
+    typedef NTSTATUS(NTAPI * pNtQueryObject)(HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    typedef NTSTATUS(NTAPI * pNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+
+    pNtCreateDebugObject NtCDO = (pNtCreateDebugObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtCreateDebugObject");
+    pNtQueryObject NtQO = (pNtQueryObject)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQueryObject");
+    pNtQuerySystemInformation NtQSI = (pNtQuerySystemInformation)
+            GetProcAddress(GetModuleHandle(TEXT("ntdll.dll")), "NtQuerySystemInformation");
+    if(NtCDO == nullptr || NtQO == nullptr || NtQSI == nullptr)
+        return false;
+
+    bool Detected = false;
+    TEST_OBJECT_ATTRIBUTES ObjAttr = { sizeof(TEST_OBJECT_ATTRIBUTES) };
+    HANDLE TempDebugObj = nullptr;
+    if(!NT_SUCCESS(NtCDO(&TempDebugObj, 0x000F000F, &ObjAttr, 0)) || TempDebugObj == nullptr)
+        return false;
+
+    // 1. NtQueryObject(ObjectTypeInformation) TOCTOU: unsanitized DebugObject
+    //    totals must never appear transiently in user memory.
+    ULONG RequiredLength = 0;
+    NTSTATUS Status = NtQO(TempDebugObj, ObjectTypeInformation, nullptr, 0, &RequiredLength);
+    if(Status == (NTSTATUS)0xC0000004L && RequiredLength >= sizeof(OBJECT_TYPE_INFORMATION))
+    {
+        OBJECT_TYPE_INFORMATION* TypeInfo =
+            (OBJECT_TYPE_INFORMATION*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, RequiredLength);
+        if(TypeInfo != nullptr)
+        {
+            TOCTOU_WATCH_CONTEXT Watch = {};
+            Watch.Running = 1;
+            Watch.Buffer = TypeInfo;
+            Watch.Offset1 = FIELD_OFFSET(OBJECT_TYPE_INFORMATION, TotalNumberOfObjects);
+            Watch.Offset2 = FIELD_OFFSET(OBJECT_TYPE_INFORMATION, TotalNumberOfHandles);
+            Watch.MaxAllowed1 = 1;
+            Watch.MaxAllowed2 = 1;
+
+            HANDLE Watcher = CreateThread(nullptr, 0, WatchTypeInfoToctouProc, &Watch, 0, nullptr);
+            if(Watcher != nullptr)
+            {
+                while(InterlockedCompareExchange(&Watch.Ready, 0, 0) == 0)
+                    SwitchToThread();
+                for(ULONG i = 0; i < 250 && InterlockedCompareExchange(&Watch.Detected, 0, 0) == 0; i++)
+                {
+                    ULONG RetLen = 0;
+                    NtQO(TempDebugObj, ObjectTypeInformation, TypeInfo, RequiredLength, &RetLen);
+                }
+                InterlockedExchange(&Watch.Running, 0);
+                WaitForSingleObject(Watcher, INFINITE);
+                CloseHandle(Watcher);
+                if(Watch.Detected != 0)
+                {
+                    printf("NtQueryObject(ObjectTypeInformation) TOCTOU detected (%ld hits)\n", Watch.Detected);
+                    Detected = true;
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, TypeInfo);
+        }
+    }
+
+    // Learn DebugObjectTypeIndex for SystemExtendedHandleInformation TOCTOU.
+    struct WATCH_HANDLE_ENTRY_EX
+    {
+        PVOID Object;
+        ULONG_PTR UniqueProcessId;
+        ULONG_PTR HandleValue;
+        ULONG GrantedAccess;
+        USHORT CreatorBackTraceIndex;
+        USHORT ObjectTypeIndex;
+        ULONG HandleAttributes;
+        ULONG Reserved;
+    };
+    struct WATCH_HANDLE_INFO_EX
+    {
+        ULONG_PTR NumberOfHandles;
+        ULONG_PTR Reserved;
+        WATCH_HANDLE_ENTRY_EX Handles[1];
+    };
+
+    USHORT DebugObjectTypeIndex = 0xFFFF;
+    ULONG SnapSize = 256 * 1024;
+    PVOID SnapBuf = nullptr;
+    for(ULONG Attempt = 0; Attempt < 12; Attempt++)
+    {
+        SnapBuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, SnapSize);
+        if(SnapBuf == nullptr)
+            break;
+        ULONG RetLen = 0;
+        Status = NtQSI(64, SnapBuf, SnapSize, &RetLen);
+        if(Status == (NTSTATUS)0xC0000004L)
+        {
+            HeapFree(GetProcessHeap(), 0, SnapBuf);
+            SnapBuf = nullptr;
+            SnapSize = RetLen > SnapSize ? RetLen + (256 * 1024) : SnapSize * 2;
+            if(SnapSize > 64 * 1024 * 1024)
+                break;
+            continue;
+        }
+        if(NT_SUCCESS(Status))
+        {
+            WATCH_HANDLE_INFO_EX* Info = (WATCH_HANDLE_INFO_EX*)SnapBuf;
+            const ULONG_PTR SelfPid = (ULONG_PTR)GetCurrentProcessId();
+            for(ULONG_PTR i = 0; i < Info->NumberOfHandles; i++)
+            {
+                if(Info->Handles[i].UniqueProcessId == SelfPid &&
+                        Info->Handles[i].HandleValue == (ULONG_PTR)TempDebugObj)
+                {
+                    DebugObjectTypeIndex = Info->Handles[i].ObjectTypeIndex;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+
+    CloseHandle(TempDebugObj);
+
+    // 2. NtQuerySystemInformation(SystemExtendedHandleInformation) TOCTOU:
+    //    debugger's DebugObject handle must never appear transiently in SnapBuf.
+    if(SnapBuf != nullptr && DebugObjectTypeIndex != 0xFFFF)
+    {
+        memset(SnapBuf, 0, SnapSize);
+        const ULONG MaxEntries =
+            (ULONG)((SnapSize - FIELD_OFFSET(WATCH_HANDLE_INFO_EX, Handles)) /
+                    sizeof(WATCH_HANDLE_ENTRY_EX));
+        TOCTOU_WATCH_CONTEXT Watch = {};
+        Watch.Running = 1;
+        Watch.Buffer = SnapBuf;
+        Watch.MaxEntries = MaxEntries;
+        Watch.DebugObjectTypeIndex = DebugObjectTypeIndex;
+        Watch.SelfPid = GetCurrentProcessId();
+
+        HANDLE Watcher = CreateThread(nullptr, 0, WatchHandleExToctouProc, &Watch, 0, nullptr);
+        if(Watcher != nullptr)
+        {
+            while(InterlockedCompareExchange(&Watch.Ready, 0, 0) == 0)
+                SwitchToThread();
+            for(ULONG i = 0; i < 200 && InterlockedCompareExchange(&Watch.Detected, 0, 0) == 0; i++)
+            {
+                ((volatile WATCH_HANDLE_INFO_EX*)SnapBuf)->NumberOfHandles = 0;
+                ULONG RetLen = 0;
+                NtQSI(64, SnapBuf, SnapSize, &RetLen);
+            }
+            InterlockedExchange(&Watch.Running, 0);
+            WaitForSingleObject(Watcher, INFINITE);
+            CloseHandle(Watcher);
+            if(Watch.Detected != 0)
+            {
+                printf("SystemExtendedHandleInformation TOCTOU detected (%ld hits)\n", Watch.Detected);
+                Detected = true;
+            }
+        }
+    }
+    if(SnapBuf != nullptr)
+        HeapFree(GetProcessHeap(), 0, SnapBuf);
+
+    // 3. NtQueryObject(ObjectTypesInformation) TOCTOU: unsanitized DebugObject
+    //    counts must never appear transiently in user memory.
+    ULONG TypesSize = 0;
+    Status = NtQO(nullptr, ObjectTypesInformation, &TypesSize, sizeof(TypesSize), &TypesSize);
+    if(Status == (NTSTATUS)0xC0000004L && TypesSize != 0)
+    {
+        const ULONG AllocSize = TypesSize + 0x10000;
+        OBJECT_ALL_INFORMATION* All =
+            (OBJECT_ALL_INFORMATION*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, AllocSize);
+        if(All != nullptr)
+        {
+            ULONG ActualLen = 0;
+            SIZE_T DebugObjOffset = (SIZE_T)-1;
+            if(NT_SUCCESS(NtQO(nullptr, ObjectTypesInformation, All, AllocSize, &ActualLen)))
+            {
+                unsigned char* Loc = (unsigned char*)All->ObjectTypeInformation;
+                const wchar_t DebugObjName[] = L"DebugObject";
+                const USHORT DebugObjLen = sizeof(DebugObjName) - sizeof(wchar_t);
+                for(ULONG i = 0; i < All->NumberOfObjects; i++)
+                {
+                    OBJECT_TYPE_INFORMATION* Type = (OBJECT_TYPE_INFORMATION*)Loc;
+                    if(Type->TypeName.Length == DebugObjLen &&
+                            memcmp(Type->TypeName.Buffer, DebugObjName, DebugObjLen) == 0)
+                    {
+                        DebugObjOffset = (SIZE_T)(Loc - (unsigned char*)All);
+                        break;
+                    }
+                    Loc = (unsigned char*)Type->TypeName.Buffer + Type->TypeName.MaximumLength;
+                    Loc = (unsigned char*)(((ULONG_PTR)Loc + sizeof(void*) - 1) &
+                                           -(LONG_PTR)sizeof(void*));
+                }
+            }
+
+            if(DebugObjOffset != (SIZE_T)-1)
+            {
+                TOCTOU_WATCH_CONTEXT Watch = {};
+                Watch.Running = 1;
+                Watch.Buffer = All;
+                Watch.Offset1 = DebugObjOffset + FIELD_OFFSET(OBJECT_TYPE_INFORMATION, TotalNumberOfObjects);
+                Watch.Offset2 = DebugObjOffset + FIELD_OFFSET(OBJECT_TYPE_INFORMATION, TotalNumberOfHandles);
+                Watch.MaxAllowed1 = 0;
+                Watch.MaxAllowed2 = 0;
+
+                HANDLE Watcher = CreateThread(nullptr, 0, WatchTypeInfoToctouProc, &Watch, 0, nullptr);
+                if(Watcher != nullptr)
+                {
+                    while(InterlockedCompareExchange(&Watch.Ready, 0, 0) == 0)
+                        SwitchToThread();
+                    for(ULONG i = 0; i < 200 && InterlockedCompareExchange(&Watch.Detected, 0, 0) == 0; i++)
+                    {
+                        ULONG RetLen = 0;
+                        NtQO(nullptr, ObjectTypesInformation, All, AllocSize, &RetLen);
+                    }
+                    InterlockedExchange(&Watch.Running, 0);
+                    WaitForSingleObject(Watcher, INFINITE);
+                    CloseHandle(Watcher);
+                    if(Watch.Detected != 0)
+                    {
+                        printf("NtQueryObject(ObjectTypesInformation) TOCTOU detected (%ld hits)\n", Watch.Detected);
+                        Detected = true;
+                    }
+                }
+            }
+            HeapFree(GetProcessHeap(), 0, All);
+        }
+    }
+
+    return Detected;
+}
+
 int main(int argc, char* argv[])
 {
     if(argc == 3 && strcmp(argv[1], "--check-device") == 0)
@@ -1883,13 +2180,14 @@ int main(int argc, char* argv[])
         const bool HandleTracingClose = CheckHandleTracingAndCloseContract();
         const bool SystemKernelDbg = CheckSystemKernelDebuggerContracts();
         const bool DebugObjHighWater = CheckDebugObjectHighWaterContract();
-        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d\n",
+        const bool QueryToctou = CheckQueryToctouContract();
+        printf("Native contracts: ProcessDebugObject=%d ProcessDebugFlags=%d ThreadHide=%d Context=%d ObjectTypesOverlap=%d SystemHandles=%d HandleTracing=%d KernelDbg=%d HighWater=%d QueryToctou=%d\n",
                ProcessDebugObject, ProcessDebugFlags, ThreadHide, ContextContracts,
                ObjectTypesOverlap, SystemHandleDebugObj, HandleTracingClose, SystemKernelDbg,
-               DebugObjHighWater);
+               DebugObjHighWater, QueryToctou);
         return ProcessDebugObject || ProcessDebugFlags || ThreadHide || ContextContracts ||
                ObjectTypesOverlap || SystemHandleDebugObj || HandleTracingClose || SystemKernelDbg ||
-               DebugObjHighWater
+               DebugObjHighWater || QueryToctou
                ? 1 : 0;
     }
 
@@ -1920,6 +2218,7 @@ int main(int argc, char* argv[])
         printf("HandleTracingAndClose: %d\n", CheckHandleTracingAndCloseContract());
         printf("ContextContracts: %d\n", CheckGetContextFailureContract());
         printf("DebugObjectHighWater: %d\n", CheckDebugObjectHighWaterContract());
+        printf("QueryToctou: %d\n", CheckQueryToctouContract());
         printf("ThreadHideContract: %d\n", CheckThreadHideFromDebuggerContract());
         puts("");
         if(argc > 1)

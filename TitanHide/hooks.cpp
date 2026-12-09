@@ -1497,6 +1497,119 @@ static NTSTATUS FilterDebugObjectHandles(
     return STATUS_SUCCESS;
 }
 
+template<typename InfoType, typename EntryType, typename CountType>
+static NTSTATUS QueryAndFilterDebugObjectHandlesKernel(
+    SYSTEM_INFORMATION_CLASS SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength,
+    PVOID DebugPort,
+    bool* OutHandled)
+{
+    *OutHandled = false;
+    const SIZE_T HeaderSize = FIELD_OFFSET(InfoType, Handles);
+    constexpr ULONG MaximumBufferSize = 64 * 1024 * 1024;
+    if(SystemInformation == nullptr ||
+            SystemInformationLength < HeaderSize ||
+            SystemInformationLength > MaximumBufferSize)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    __try
+    {
+        ProbeForWrite(SystemInformation, SystemInformationLength, 1);
+        if(ARGUMENT_PRESENT(ReturnLength))
+            ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        *OutHandled = true;
+        return GetExceptionCode();
+    }
+
+    PVOID KernelBuffer = ExAllocatePoolWithTag(
+                             PagedPool,
+                             SystemInformationLength,
+                             'hSyT');
+    if(KernelBuffer == nullptr)
+        return STATUS_SUCCESS;
+
+    *OutHandled = true;
+    ULONG KernelReturnLength = 0;
+    NTSTATUS Status = Undocumented::ZwQuerySystemInformation(
+                          SystemInformationClass,
+                          KernelBuffer,
+                          SystemInformationLength,
+                          &KernelReturnLength);
+    if(!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(KernelBuffer, 'hSyT');
+        if(ARGUMENT_PRESENT(ReturnLength) && Status == STATUS_INFO_LENGTH_MISMATCH)
+        {
+            __try
+            {
+                ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+                *ReturnLength = KernelReturnLength;
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                return GetExceptionCode();
+            }
+        }
+        return Status;
+    }
+
+    InfoType* HandleInfo = (InfoType*)KernelBuffer;
+    const SIZE_T MaximumEntries =
+        (SystemInformationLength - HeaderSize) / sizeof(EntryType);
+    const CountType NumberOfHandles = HandleInfo->NumberOfHandles;
+    if((SIZE_T)NumberOfHandles <= MaximumEntries)
+    {
+        CountType WriteIndex = 0;
+        for(CountType ReadIndex = 0; ReadIndex < NumberOfHandles; ReadIndex++)
+        {
+            const EntryType Entry = HandleInfo->Handles[ReadIndex];
+            if(Entry.Object == DebugPort)
+                continue;
+            if(WriteIndex != ReadIndex)
+                HandleInfo->Handles[WriteIndex] = Entry;
+            WriteIndex++;
+        }
+
+        if(WriteIndex != NumberOfHandles)
+        {
+            RtlZeroMemory(
+                &HandleInfo->Handles[WriteIndex],
+                (SIZE_T)(NumberOfHandles - WriteIndex) * sizeof(EntryType));
+            HandleInfo->NumberOfHandles = WriteIndex;
+            KernelReturnLength = (ULONG)(HeaderSize + (SIZE_T)WriteIndex * sizeof(EntryType));
+        }
+    }
+
+    const SIZE_T CopyLength =
+        (KernelReturnLength != 0 && KernelReturnLength <= SystemInformationLength)
+        ? KernelReturnLength
+        : SystemInformationLength;
+    __try
+    {
+        ProbeForWrite(SystemInformation, CopyLength, 1);
+        if(ARGUMENT_PRESENT(ReturnLength))
+            ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+
+        RtlCopyMemory(SystemInformation, KernelBuffer, CopyLength);
+        if(ARGUMENT_PRESENT(ReturnLength))
+            *ReturnLength = KernelReturnLength;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = GetExceptionCode();
+    }
+
+    ExFreePoolWithTag(KernelBuffer, 'hSyT');
+    return Status;
+}
+
 static NTSTATUS NTAPI HookNtQuerySystemInformation(
     IN SYSTEM_INFORMATION_CLASS SystemInformationClass,
     OUT PVOID SystemInformation,
@@ -1573,6 +1686,49 @@ static NTSTATUS NTAPI HookNtQuerySystemInformation(
                 }
                 return QueryStatus;
             }
+        }
+    }
+
+    // Filter DebugObject handles in a kernel pool buffer so debugger handles
+    // never transiently appear in user memory (eliminating TOCTOU races).
+    if(SystemInformation != nullptr &&
+            (SystemInformationClass == SystemHandleInformation ||
+             SystemInformationClass == SystemExtendedHandleInformation) &&
+            Hider::IsHidden(pid, HideDebugObject))
+    {
+        PVOID DebugPort = PsGetProcessDebugPort(PsGetCurrentProcess());
+        if(DebugPort != nullptr)
+        {
+            bool Handled = false;
+            NTSTATUS Status = STATUS_SUCCESS;
+            if(SystemInformationClass == SystemHandleInformation)
+            {
+                Status = QueryAndFilterDebugObjectHandlesKernel<
+                             SYSTEM_HANDLE_INFORMATION_LOCAL,
+                             SYSTEM_HANDLE_TABLE_ENTRY_INFO_LOCAL,
+                             ULONG>(
+                             SystemInformationClass,
+                             SystemInformation,
+                             SystemInformationLength,
+                             ReturnLength,
+                             DebugPort,
+                             &Handled);
+            }
+            else
+            {
+                Status = QueryAndFilterDebugObjectHandlesKernel<
+                             SYSTEM_HANDLE_INFORMATION_EX_LOCAL,
+                             SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX_LOCAL,
+                             ULONG_PTR>(
+                             SystemInformationClass,
+                             SystemInformation,
+                             SystemInformationLength,
+                             ReturnLength,
+                             DebugPort,
+                             &Handled);
+            }
+            if(Handled)
+                return Status;
         }
     }
 
@@ -1852,6 +2008,219 @@ static void RemoveDebugObjectContribution(
         TypeInformation->HighWaterNumberOfHandles = TypeInformation->TotalNumberOfHandles;
 }
 
+static NTSTATUS QueryObjectDebugFilteredKernel(
+    IN HANDLE Handle OPTIONAL,
+    IN OBJECT_INFORMATION_CLASS ObjectInformationClass,
+    OUT PVOID ObjectInformation,
+    IN ULONG ObjectInformationLength,
+    OUT PULONG ReturnLength OPTIONAL,
+    IN ULONG Pid,
+    OUT bool* OutHandled)
+{
+    *OutHandled = false;
+    constexpr ULONG MaximumKernelCopySize = 16 * 1024 * 1024;
+    const ULONG MinimumLength =
+        (ObjectInformationClass == ObjectTypeInformation)
+        ? (ULONG)sizeof(OBJECT_TYPE_INFORMATION)
+        : (ULONG)sizeof(OBJECT_ALL_INFORMATION);
+    if(ObjectInformation == nullptr ||
+            ObjectInformationLength < MinimumLength ||
+            ObjectInformationLength > MaximumKernelCopySize ||
+            ((ULONG_PTR)ObjectInformation & (sizeof(void*) - 1)) != 0)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    __try
+    {
+        ProbeForWrite(ObjectInformation, ObjectInformationLength, sizeof(ULONG));
+        if(ARGUMENT_PRESENT(ReturnLength))
+            ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        *OutHandled = true;
+        return GetExceptionCode();
+    }
+
+    HANDLE QueryHandle = nullptr;
+    if(ObjectInformationClass == ObjectTypeInformation)
+    {
+        // Validate user-mode handle before calling ZwQueryObject (KernelMode).
+        PVOID ReferencedObject = nullptr;
+        const NTSTATUS RefStatus = ObReferenceObjectByHandle(
+                                       Handle,
+                                       0,
+                                       nullptr,
+                                       ExGetPreviousMode(),
+                                       &ReferencedObject,
+                                       nullptr);
+        if(!NT_SUCCESS(RefStatus))
+        {
+            *OutHandled = true;
+            return RefStatus;
+        }
+        ObDereferenceObject(ReferencedObject);
+        QueryHandle = Handle;
+    }
+
+    PVOID KernelBuffer = ExAllocatePoolWithTag(
+                             PagedPool,
+                             ObjectInformationLength,
+                             'qObT');
+    if(KernelBuffer == nullptr)
+        return STATUS_SUCCESS;
+
+    *OutHandled = true;
+    ULONG KernelReturnLength = 0;
+    NTSTATUS Status = ZwQueryObject(
+                          QueryHandle,
+                          ObjectInformationClass,
+                          KernelBuffer,
+                          ObjectInformationLength,
+                          &KernelReturnLength);
+    if(!NT_SUCCESS(Status))
+    {
+        ExFreePoolWithTag(KernelBuffer, 'qObT');
+        if(ARGUMENT_PRESENT(ReturnLength) &&
+                (Status == STATUS_INFO_LENGTH_MISMATCH ||
+                 Status == STATUS_BUFFER_OVERFLOW ||
+                 Status == STATUS_BUFFER_TOO_SMALL))
+        {
+            __try
+            {
+                ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+                *ReturnLength = KernelReturnLength;
+            }
+            __except(EXCEPTION_EXECUTE_HANDLER)
+            {
+                return GetExceptionCode();
+            }
+        }
+        return Status;
+    }
+
+    const SIZE_T CopyLength =
+        (KernelReturnLength != 0 && KernelReturnLength <= ObjectInformationLength)
+        ? KernelReturnLength
+        : ObjectInformationLength;
+    const PUCHAR KernelStart = (PUCHAR)KernelBuffer;
+    const PUCHAR KernelEnd = KernelStart + CopyLength;
+    const PUCHAR UserStart = (PUCHAR)ObjectInformation;
+    UNICODE_STRING DebugObject;
+    RtlInitUnicodeString(&DebugObject, L"DebugObject");
+
+    if(ObjectInformationClass == ObjectTypeInformation)
+    {
+        OBJECT_TYPE_INFORMATION* KernelType = (OBJECT_TYPE_INFORMATION*)KernelBuffer;
+        const bool NameMatches =
+            KernelType->TypeName.Buffer != nullptr &&
+            (PUCHAR)KernelType->TypeName.Buffer >= KernelStart &&
+            (PUCHAR)KernelType->TypeName.Buffer <= KernelEnd &&
+            KernelType->TypeName.Length == DebugObject.Length &&
+            (SIZE_T)(KernelEnd - (PUCHAR)KernelType->TypeName.Buffer) >= DebugObject.Length &&
+            RtlCompareMemory(KernelType->TypeName.Buffer,
+                             DebugObject.Buffer,
+                             DebugObject.Length) == DebugObject.Length;
+        if(NameMatches || IsDebugObjectTypeDescriptor(KernelType, nullptr, &gDebugObjectTypeSignature))
+        {
+            DEBUG_OBJECT_CONTRIBUTION Contribution;
+            if(QueryDebugObjectContribution(&Contribution))
+            {
+                Log("DebugObject by %d\r\n", Pid);
+                RemoveDebugObjectContribution(KernelType, &Contribution);
+            }
+        }
+
+        if(KernelType->TypeName.Buffer != nullptr &&
+                (PUCHAR)KernelType->TypeName.Buffer >= KernelStart &&
+                (PUCHAR)KernelType->TypeName.Buffer < KernelEnd)
+        {
+            KernelType->TypeName.Buffer =
+                (PWCH)(UserStart + ((PUCHAR)KernelType->TypeName.Buffer - KernelStart));
+        }
+    }
+    else if(ObjectInformationClass == ObjectTypesInformation)
+    {
+        OBJECT_ALL_INFORMATION* AllInfo = (OBJECT_ALL_INFORMATION*)KernelBuffer;
+        PUCHAR Location = (PUCHAR)AllInfo->ObjectTypeInformation;
+        const ULONG TotalObjects = AllInfo->NumberOfObjects;
+        for(ULONG i = 0; i < TotalObjects; i++)
+        {
+            if(Location < KernelStart ||
+                    Location > KernelEnd ||
+                    (SIZE_T)(KernelEnd - Location) < sizeof(OBJECT_TYPE_INFORMATION))
+            {
+                break;
+            }
+
+            OBJECT_TYPE_INFORMATION* Entry = (OBJECT_TYPE_INFORMATION*)Location;
+            PUCHAR InlineTypeName = (PUCHAR)(Entry + 1);
+            const bool NameMatches =
+                Entry->TypeName.Buffer != nullptr &&
+                (PUCHAR)Entry->TypeName.Buffer >= KernelStart &&
+                (PUCHAR)Entry->TypeName.Buffer <= KernelEnd &&
+                Entry->TypeName.Length == DebugObject.Length &&
+                (SIZE_T)(KernelEnd - (PUCHAR)Entry->TypeName.Buffer) >= DebugObject.Length &&
+                RtlCompareMemory(Entry->TypeName.Buffer,
+                                 DebugObject.Buffer,
+                                 DebugObject.Length) == DebugObject.Length;
+            if(NameMatches || IsDebugObjectTypeDescriptor(Entry, nullptr, &gDebugObjectTypeSignature))
+            {
+                DEBUG_OBJECT_CONTRIBUTION Contribution;
+                if(QueryDebugObjectContribution(&Contribution))
+                {
+                    Log("DebugObject by %d\r\n", Pid);
+                    RemoveDebugObjectContribution(Entry, &Contribution);
+                }
+            }
+
+            ULONG_PTR Next = 0;
+            if(Entry->TypeName.Buffer != nullptr &&
+                    (PUCHAR)Entry->TypeName.Buffer >= KernelStart &&
+                    (PUCHAR)Entry->TypeName.Buffer <= KernelEnd &&
+                    Entry->TypeName.MaximumLength <= (SIZE_T)(KernelEnd - (PUCHAR)Entry->TypeName.Buffer))
+            {
+                Next = (ULONG_PTR)Entry->TypeName.Buffer + Entry->TypeName.MaximumLength;
+                Entry->TypeName.Buffer =
+                    (PWCH)(UserStart + ((PUCHAR)Entry->TypeName.Buffer - KernelStart));
+            }
+            else if(InlineTypeName <= KernelEnd &&
+                    Entry->TypeName.MaximumLength <= (SIZE_T)(KernelEnd - InlineTypeName))
+            {
+                Next = (ULONG_PTR)InlineTypeName + Entry->TypeName.MaximumLength;
+            }
+            else
+            {
+                break;
+            }
+
+            Next = (Next + sizeof(void*) - 1) & -(LONG_PTR)sizeof(void*);
+            if(Next <= (ULONG_PTR)Location || Next > (ULONG_PTR)KernelEnd)
+                break;
+            Location = (PUCHAR)Next;
+        }
+    }
+
+    __try
+    {
+        ProbeForWrite(ObjectInformation, CopyLength, 1);
+        if(ARGUMENT_PRESENT(ReturnLength))
+            ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+
+        RtlCopyMemory(ObjectInformation, KernelBuffer, CopyLength);
+        if(ARGUMENT_PRESENT(ReturnLength))
+            *ReturnLength = KernelReturnLength;
+    }
+    __except(EXCEPTION_EXECUTE_HANDLER)
+    {
+        Status = GetExceptionCode();
+    }
+
+    ExFreePoolWithTag(KernelBuffer, 'qObT');
+    return Status;
+}
+
 static NTSTATUS NTAPI HookNtQueryObject(
     IN HANDLE Handle OPTIONAL,
     IN OBJECT_INFORMATION_CLASS ObjectInformationClass,
@@ -1864,10 +2233,29 @@ static NTSTATUS NTAPI HookNtQueryObject(
     if(ExGetPreviousMode() == KernelMode)
         return Undocumented::NtQueryObject(Handle, ObjectInformationClass, ObjectInformation, ObjectInformationLength, ReturnLength);
 
+    const ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+    if(ObjectInformation != nullptr &&
+            (ObjectInformationClass == ObjectTypeInformation ||
+             ObjectInformationClass == ObjectTypesInformation) &&
+            Hider::IsHidden(pid, HideDebugObject) &&
+            PsGetProcessDebugPort(PsGetCurrentProcess()) != nullptr)
+    {
+        bool Handled = false;
+        const NTSTATUS KernelStatus = QueryObjectDebugFilteredKernel(
+                                          Handle,
+                                          ObjectInformationClass,
+                                          ObjectInformation,
+                                          ObjectInformationLength,
+                                          ReturnLength,
+                                          pid,
+                                          &Handled);
+        if(Handled)
+            return KernelStatus;
+    }
+
     NTSTATUS ret = Undocumented::NtQueryObject(Handle, ObjectInformationClass, ObjectInformation, ObjectInformationLength, ReturnLength);
     if(NT_SUCCESS(ret) && ObjectInformation)
     {
-        ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
         UNICODE_STRING DebugObject;
         RtlInitUnicodeString(&DebugObject, L"DebugObject");
         if(ObjectInformationClass == ObjectTypeInformation &&
