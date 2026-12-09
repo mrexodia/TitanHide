@@ -19,7 +19,22 @@ static void DriverUnload(IN PDRIVER_OBJECT DriverObject)
     NTDLL::Deinitialize();
 }
 
-static NTSTATUS DriverCreateClose(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
+static NTSTATUS DriverCreate(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    NTSTATUS Status = STATUS_SUCCESS;
+    if(Irp->RequestorMode != KernelMode &&
+            Hider::IsProcessHidden((ULONG)(ULONG_PTR)PsGetCurrentProcessId()))
+    {
+        Status = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+static NTSTATUS DriverClose(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -41,6 +56,15 @@ static NTSTATUS DriverWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 {
     UNREFERENCED_PARAMETER(DeviceObject);
     NTSTATUS RetStatus = STATUS_SUCCESS;
+    if(Irp->RequestorMode != KernelMode &&
+            Hider::IsProcessHidden((ULONG)(ULONG_PTR)PsGetCurrentProcessId()))
+    {
+        RetStatus = STATUS_ACCESS_DENIED;
+        Irp->IoStatus.Status = RetStatus;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return RetStatus;
+    }
     PIO_STACK_LOCATION pIoStackIrp = IoGetCurrentIrpStackLocation(Irp);
     if(pIoStackIrp)
     {
@@ -48,17 +72,17 @@ static NTSTATUS DriverWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
         if(pInBuffer)
         {
             if(Hider::ProcessData(pInBuffer, pIoStackIrp->Parameters.Write.Length))
-                Log("[TITANHIDE] HiderProcessData OK!\r\n");
+                Log("HiderProcessData OK!\r\n");
             else
             {
-                Log("[TITANHIDE] HiderProcessData failed...\r\n");
+                Log("HiderProcessData failed...\r\n");
                 RetStatus = STATUS_UNSUCCESSFUL;
             }
         }
     }
     else
     {
-        Log("[TITANHIDE] Invalid IRP stack pointer...\r\n");
+        Log("Invalid IRP stack pointer...\r\n");
         RetStatus = STATUS_UNSUCCESSFUL;
     }
     Irp->IoStatus.Status = RetStatus;
@@ -69,6 +93,8 @@ static NTSTATUS DriverWrite(IN PDEVICE_OBJECT DeviceObject, IN PIRP Irp)
 
 extern "C" NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING RegistryPath)
 {
+    Hider::Initialize();
+
     // Initialize name buffers
     RtlInitEmptyUnicodeString(&DeviceName, DeviceNameBuffer, sizeof(DeviceNameBuffer));
     RtlAppendUnicodeToString(&DeviceName, L"\\Device\\");
@@ -103,8 +129,8 @@ extern "C" NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRI
     // Use the driver name
     RtlAppendUnicodeStringToString(&DeviceName, &DriverName);
     RtlAppendUnicodeStringToString(&Win32Device, &DriverName);
-    InitLog(&DriverName);
-    Log("[TITANHIDE] DriverName: %.*ws\r\n", DriverName.Length / sizeof(WCHAR), DriverName.Buffer);
+    InitLog(RegistryPath, &DriverName);
+    Log("DriverName: %.*ws\r\n", DriverName.Length / sizeof(WCHAR), DriverName.Buffer);
 
     PDEVICE_OBJECT DeviceObject = NULL;
     NTSTATUS status;
@@ -113,30 +139,30 @@ extern "C" NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRI
     DriverObject->DriverUnload = DriverUnload;
     for(unsigned int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
         DriverObject->MajorFunction[i] = DriverDefaultHandler;
-    DriverObject->MajorFunction[IRP_MJ_CREATE] = DriverCreateClose;
-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DriverCreateClose;
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = DriverCreate;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DriverClose;
     DriverObject->MajorFunction[IRP_MJ_WRITE] = DriverWrite;
 
     //read ntdll.dll from disk so we can use it for exports
     if(!NT_SUCCESS(NTDLL::Initialize()))
     {
-        Log("[TITANHIDE] Ntdll::Initialize() failed...\r\n");
+        Log("Ntdll::Initialize() failed...\r\n");
         return STATUS_UNSUCCESSFUL;
     }
 
     //initialize undocumented APIs
     if(!Undocumented::UndocumentedInit())
     {
-        Log("[TITANHIDE] UndocumentedInit() failed...\r\n");
+        Log("UndocumentedInit() failed...\r\n");
         return STATUS_UNSUCCESSFUL;
     }
-    Log("[TITANHIDE] UndocumentedInit() was successful!\r\n");
+    Log("UndocumentedInit() was successful!\r\n");
 
     //find the offset of CrossThreadFlags in ETHREAD
     status = FindCrossThreadFlagsOffset(&CrossThreadFlagsOffset);
     if(!NT_SUCCESS(status))
     {
-        Log("[TITANHIDE] FindCrossThreadFlagsOffset() failed: 0x%lX\r\n", status);
+        Log("FindCrossThreadFlagsOffset() failed: 0x%lX\r\n", status);
         return status;
     }
 
@@ -150,29 +176,32 @@ extern "C" NTSTATUS DriverEntry(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRI
                             &DeviceObject);
     if(!NT_SUCCESS(status))
     {
-        Log("[TITANHIDE] IoCreateDevice Error...\r\n");
+        Log("IoCreateDevice Error...\r\n");
         return status;
     }
     if(!DeviceObject)
     {
-        Log("[TITANHIDE] Unexpected I/O Error...\r\n");
+        Log("Unexpected I/O Error...\r\n");
         return STATUS_UNEXPECTED_IO_ERROR;
     }
-    Log("[TITANHIDE] Device %.*ws created successfully!\r\n", DeviceName.Length / sizeof(WCHAR), DeviceName.Buffer);
+    Log("Device %.*ws created successfully!\r\n", DeviceName.Length / sizeof(WCHAR), DeviceName.Buffer);
 
-    //create symbolic link
+    //create symbolic link while DO_DEVICE_INITIALIZING is still set so
+    //user-mode writes cannot race with Hooks::Initialize().
     DeviceObject->Flags |= DO_BUFFERED_IO;
-    DeviceObject->Flags &= (~DO_DEVICE_INITIALIZING);
     status = IoCreateSymbolicLink(&Win32Device, &DeviceName);
     if(!NT_SUCCESS(status))
     {
-        Log("[TITANHIDE] IoCreateSymbolicLink Error...\r\n");
+        Log("IoCreateSymbolicLink Error...\r\n");
+        IoDeleteDevice(DeviceObject);
         return status;
     }
-    Log("[TITANHIDE] Symbolic link %.*ws->%.*ws created!\r\n", Win32Device.Length / sizeof(WCHAR), Win32Device.Buffer, DeviceName.Length / sizeof(WCHAR), DeviceName.Buffer);
+    Log("Symbolic link %.*ws->%.*ws created!\r\n", Win32Device.Length / sizeof(WCHAR), Win32Device.Buffer, DeviceName.Length / sizeof(WCHAR), DeviceName.Buffer);
 
-    //initialize hooking
-    Log("[TITANHIDE] Hooks::Initialize() hooked %d functions\r\n", Hooks::Initialize());
+    //initialize hooking before exposing the device to user-mode I/O
+    Log("Hooks::Initialize() hooked %d functions\r\n", Hooks::Initialize());
+
+    DeviceObject->Flags &= (~DO_DEVICE_INITIALIZING);
 
     return STATUS_SUCCESS;
 }

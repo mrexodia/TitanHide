@@ -149,6 +149,11 @@ typedef NTSTATUS(NTAPI* NTTERMINATETHREAD)(
     IN NTSTATUS ExitStatus
 );
 
+typedef NTSTATUS(NTAPI* NTRESUMETHREAD)(
+    IN HANDLE ThreadHandle,
+    OUT PULONG PreviousSuspendCount OPTIONAL
+);
+
 static ZWQUERYINFORMATIONPROCESS ZwQIP = 0;
 static NTQUERYINFORMATIONTHREAD NtQIT = 0;
 static NTQUERYOBJECT NtQO = 0;
@@ -169,6 +174,7 @@ static ZWCREATETHREADEX ZwCrThrEx = 0;
 static NTCREATETHREADEX NtCrThrEx = 0;
 static ZWTERMINATETHREAD ZwTermThr = 0;
 static NTTERMINATETHREAD NtTermThr = 0;
+static NTRESUMETHREAD NtResThr = 0;
 
 NTSTATUS NTAPI Undocumented::ZwQueryInformationProcess(
     IN HANDLE ProcessHandle,
@@ -357,6 +363,13 @@ NTSTATUS NTAPI Undocumented::NtTerminateThread(
     return NtTermThr(ThreadHandle, ExitStatus);
 }
 
+NTSTATUS NTAPI Undocumented::NtResumeThread(
+    IN HANDLE ThreadHandle,
+    OUT PULONG PreviousSuspendCount OPTIONAL)
+{
+    return NtResThr(ThreadHandle, PreviousSuspendCount);
+}
+
 bool Undocumented::UndocumentedInit()
 {
     //Exported kernel functions after this
@@ -503,6 +516,12 @@ bool Undocumented::UndocumentedInit()
         if(!NtTermThr)
             return false;
     }
+    if(!NtResThr)
+    {
+        NtResThr = (NTRESUMETHREAD)SSDT::GetFunctionAddress("NtResumeThread");
+        if(!NtResThr)
+            return false;
+    }
     return true;
 }
 
@@ -540,9 +559,9 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
                       0,
                       &SystemInfoBufferSize);
 
-    if(!SystemInfoBufferSize)
+    if(!SystemInfoBufferSize || SystemInfoBufferSize > MAXULONG / 2)
     {
-        Log("[TITANHIDE] ZwQuerySystemInformation (1) failed...\r\n");
+        Log("ZwQuerySystemInformation (1) failed...\r\n");
         return NULL;
     }
 
@@ -550,7 +569,7 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
 
     if(!pSystemInfoBuffer)
     {
-        Log("[TITANHIDE] ExAllocatePool failed...\r\n");
+        Log("ExAllocatePool failed...\r\n");
         return NULL;
     }
 
@@ -561,14 +580,14 @@ PVOID Undocumented::GetKernelBase(PULONG pImageSize)
              SystemInfoBufferSize * 2,
              &SystemInfoBufferSize);
 
-    if(NT_SUCCESS(status))
+    if(NT_SUCCESS(status) && pSystemInfoBuffer->Count != 0)
     {
         pModuleBase = pSystemInfoBuffer->Module[0].ImageBase;
         if(pImageSize)
             *pImageSize = pSystemInfoBuffer->Module[0].ImageSize;
     }
     else
-        Log("[TITANHIDE] ZwQuerySystemInformation (2) failed...\r\n");
+        Log("ZwQuerySystemInformation (2) failed...\r\n");
 
     ExFreePool(pSystemInfoBuffer);
 

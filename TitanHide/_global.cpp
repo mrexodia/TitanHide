@@ -58,7 +58,8 @@ void* RtlAllocateMemory(bool InZeroMemory, SIZE_T InSize)
 
 void RtlFreeMemory(void* InPointer)
 {
-    ExFreePool(InPointer);
+    if(InPointer != nullptr)
+        ExFreePool(InPointer);
 }
 
 NTSTATUS RtlSuperCopyMemory(IN VOID UNALIGNED* Destination, IN CONST VOID UNALIGNED* Source, IN ULONG Length)

@@ -17,7 +17,7 @@ NTSTATUS NTDLL::Initialize()
     if(KeGetCurrentIrql() != PASSIVE_LEVEL)
     {
 #ifdef _DEBUG
-        DbgPrint("[TITANHIDE] KeGetCurrentIrql != PASSIVE_LEVEL!\n");
+        DbgPrint("%sKeGetCurrentIrql != PASSIVE_LEVEL!\n", GetLogPrefix());
 #endif
         return STATUS_UNSUCCESSFUL;
     }
@@ -39,9 +39,26 @@ NTSTATUS NTDLL::Initialize()
         NtStatus = ZwQueryInformationFile(FileHandle, &IoStatusBlock, &StandardInformation, sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation);
         if(NT_SUCCESS(NtStatus))
         {
+            constexpr ULONG MaximumNtdllSize = 64 * 1024 * 1024;
+            if(StandardInformation.EndOfFile.HighPart != 0 ||
+                    StandardInformation.EndOfFile.LowPart == 0 ||
+                    StandardInformation.EndOfFile.LowPart > MaximumNtdllSize)
+            {
+                NtStatus = STATUS_INVALID_IMAGE_FORMAT;
+                Log("Invalid ntdll.dll file size.\r\n");
+                ZwClose(FileHandle);
+                return NtStatus;
+            }
+
             FileSize = StandardInformation.EndOfFile.LowPart;
-            Log("[TITANHIDE] FileSize of ntdll.dll is %08X!\r\n", StandardInformation.EndOfFile.LowPart);
+            Log("FileSize of ntdll.dll is %08X!\r\n", StandardInformation.EndOfFile.LowPart);
             FileData = (unsigned char*)RtlAllocateMemory(true, FileSize);
+            if(FileData == nullptr)
+            {
+                ZwClose(FileHandle);
+                FileSize = 0;
+                return STATUS_NO_MEMORY;
+            }
 
             LARGE_INTEGER ByteOffset;
             ByteOffset.LowPart = ByteOffset.HighPart = 0;
@@ -52,24 +69,30 @@ NTSTATUS NTDLL::Initialize()
                                   FileSize,
                                   &ByteOffset, NULL);
 
-            if(!NT_SUCCESS(NtStatus))
+            if(!NT_SUCCESS(NtStatus) || IoStatusBlock.Information != FileSize)
             {
                 RtlFreeMemory(FileData);
-                Log("[TITANHIDE] ZwReadFile failed with status %08X...\r\n", NtStatus);
+                FileData = nullptr;
+                FileSize = 0;
+                if(NT_SUCCESS(NtStatus))
+                    NtStatus = STATUS_END_OF_FILE;
+                Log("ZwReadFile failed with status %08X...\r\n", NtStatus);
             }
         }
         else
-            Log("[TITANHIDE] ZwQueryInformationFile failed with status %08X...\r\n", NtStatus);
+            Log("ZwQueryInformationFile failed with status %08X...\r\n", NtStatus);
         ZwClose(FileHandle);
     }
     else
-        Log("[TITANHIDE] ZwCreateFile failed with status %08X...\r\n", NtStatus);
+        Log("ZwCreateFile failed with status %08X...\r\n", NtStatus);
     return NtStatus;
 }
 
 void NTDLL::Deinitialize()
 {
     RtlFreeMemory(FileData);
+    FileData = nullptr;
+    FileSize = 0;
 }
 
 int NTDLL::GetExportSsdtIndex(const char* ExportName)
@@ -84,7 +107,8 @@ int NTDLL::GetExportSsdtIndex(const char* ExportName)
     {
         if(ExportData[i] == 0xC2 || ExportData[i] == 0xC3)  //RET
             break;
-        if(ExportData[i] == 0xB8)  //mov eax,X
+        if(ExportData[i] == 0xB8 &&
+                ExportOffset + i <= FileSize - sizeof(int) - 1)  //mov eax,X
         {
             SsdtOffset = *(int*)(ExportData + i + 1);
             break;
@@ -93,7 +117,7 @@ int NTDLL::GetExportSsdtIndex(const char* ExportName)
 
     if(SsdtOffset == -1)
     {
-        Log("[TITANHIDE] SSDT Offset for %s not found...\r\n", ExportName);
+        Log("SSDT Offset for %s not found...\r\n", ExportName);
     }
 
     return SsdtOffset;

@@ -1,5 +1,6 @@
 #include "threadhidefromdbg.h"
 #include "undocumented.h"
+#include "hooks.h"
 #include "log.h"
 
 // Exclude false positive matches in the KTHREAD/Tcb header
@@ -20,6 +21,8 @@ NTSTATUS ReferenceProcessByName(_Outptr_ PEPROCESS* Process, _In_ PUNICODE_STRIN
     ULONG Size;
     if(Undocumented::ZwQuerySystemInformation(SystemProcessInformation, nullptr, 0, &Size) != STATUS_INFO_LENGTH_MISMATCH)
         return STATUS_UNSUCCESSFUL;
+    if(Size == 0 || Size > MAXULONG / 2)
+        return STATUS_INSUFFICIENT_RESOURCES;
     const PSYSTEM_PROCESS_INFORMATION SystemProcessInfo =
         (PSYSTEM_PROCESS_INFORMATION)ExAllocatePoolWithTag(NonPagedPool, 2 * Size, 'croP');
     if(SystemProcessInfo == nullptr)
@@ -81,7 +84,7 @@ NTSTATUS FindCrossThreadFlagsOffset(_Out_ PULONG Offset)
 #endif
           )
         {
-            Log("[TITANHIDE] FindCrossThreadFlagsOffset: unsupported OS!\r\n");
+            Log("FindCrossThreadFlagsOffset: unsupported OS!\r\n");
             return STATUS_NOT_SUPPORTED;
         }
 
@@ -168,13 +171,13 @@ NTSTATUS FindCrossThreadFlagsOffset(_Out_ PULONG Offset)
 
     if(MatchesFound != 1)
     {
-        Log("[TITANHIDE] Failed to find reliable match for CrossThreadFlags offset: wanted 1 match, found %u.\r\n", MatchesFound);
+        Log("Failed to find reliable match for CrossThreadFlags offset: wanted 1 match, found %u.\r\n", MatchesFound);
         Status = STATUS_NOT_FOUND;
         goto Exit;
     }
 
     *Offset = LastMatchFound;
-    Log("[TITANHIDE] Found CrossThreadFlags at offset +0x%04X. 'HideFromDebugger' will be stripped from running threads in target processes.\r\n", *Offset);
+    Log("Found CrossThreadFlags at offset +0x%04X. 'HideFromDebugger' will be stripped from running threads in target processes.\r\n", *Offset);
 
 Exit:
     if(Thread != nullptr)
@@ -192,9 +195,8 @@ Exit:
     return Status;
 }
 
-// The NtQueryInformationThread hook prevents a process from enabling ThreadHideFromDebugger on
-// new threads, but there is no kernel API to disable this flag on threads that already have it.
-// This function uses DKOM to strip the HideFromDebugger flag from all threads in a process.
+// There is no kernel API to clear HideFromDebugger on threads that already
+// have it, so use DKOM and preserve its observable query state virtually.
 NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
 {
     PSYSTEM_PROCESS_INFORMATION SystemProcessInfo = nullptr, Entry;
@@ -213,6 +215,11 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
     Status = Undocumented::ZwQuerySystemInformation(SystemProcessInformation, nullptr, 0, &Size);
     if(Status != STATUS_INFO_LENGTH_MISMATCH)
         goto Exit;
+    if(Size == 0 || Size > MAXULONG / 2)
+    {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
 
     SystemProcessInfo = (PSYSTEM_PROCESS_INFORMATION)ExAllocatePoolWithTag(NonPagedPool, 2 * Size, 'croP');
     if(SystemProcessInfo == nullptr)
@@ -237,12 +244,24 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
                 Status = PsLookupThreadByThreadId(Entry->Threads[i].ClientId.UniqueThread, &Thread);
                 if(NT_SUCCESS(Status))
                 {
-                    LONG* CrossThreadFlagsAddress = (LONG*)((ULONG_PTR)Thread + CrossThreadFlagsOffset);
-                    if((InterlockedAnd(CrossThreadFlagsAddress, ~PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
+                    if(PsGetProcessId(PsGetThreadProcess(Thread)) == (HANDLE)(ULONG_PTR)Pid)
                     {
-                        NumThreadFlagsStripped++;
-                        Log("[TITANHIDE] Stripped ThreadHideFromDebugger flag from PID %u, TID %u!\r\n",
-                            Pid, (ULONG)(ULONG_PTR)Entry->Threads[i].ClientId.UniqueThread);
+                        LONG* CrossThreadFlagsAddress = (LONG*)((ULONG_PTR)Thread + CrossThreadFlagsOffset);
+                        if(((*(volatile LONG*)CrossThreadFlagsAddress) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
+                        {
+                            // Register virtual state before clearing the one-way physical bit
+                            // so concurrent ThreadHideFromDebugger queries never observe FALSE
+                            // and failed registrations leave native state intact.
+                            if(Hooks::RegisterVirtualThreadHide(Thread))
+                            {
+                                if((InterlockedAnd(CrossThreadFlagsAddress, ~PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) & PS_CROSS_THREAD_FLAGS_HIDEFROMDBG) != 0)
+                                {
+                                    NumThreadFlagsStripped++;
+                                    Log("Stripped ThreadHideFromDebugger flag from PID %u, TID %u!\r\n",
+                                        Pid, (ULONG)(ULONG_PTR)Entry->Threads[i].ClientId.UniqueThread);
+                                }
+                            }
+                        }
                     }
                     ObDereferenceObject(Thread);
                 }
@@ -258,14 +277,14 @@ NTSTATUS UndoHideFromDebuggerInRunningThreads(_In_ ULONG Pid)
 
     if(!Found)
     {
-        Log("[TITANHIDE] PID %u was not found in the process list!\r\n", Pid);
+        Log("PID %u was not found in the process list!\r\n", Pid);
     }
     else
     {
         if(NumThreadFlagsStripped == 0)
-            Log("[TITANHIDE] PID %u does not have any threads with the ThreadHideFromDebugger flag set.\r\n", Pid);
+            Log("PID %u does not have any threads with the ThreadHideFromDebugger flag set.\r\n", Pid);
         else
-            Log("[TITANHIDE] Stripped ThreadHideFromDebugger flag from %u threads in PID %u!\r\n", NumThreadFlagsStripped, Pid);
+            Log("Stripped ThreadHideFromDebugger flag from %u threads in PID %u!\r\n", NumThreadFlagsStripped, Pid);
     }
 
     Status = Found ? STATUS_SUCCESS : STATUS_NOT_FOUND;

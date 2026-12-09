@@ -44,7 +44,7 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
     PIMAGE_DOS_HEADER pdh = (PIMAGE_DOS_HEADER)FileData;
     if(pdh->e_magic != IMAGE_DOS_SIGNATURE)
     {
-        Log("[TITANHIDE] Invalid IMAGE_DOS_SIGNATURE!\r\n");
+        Log("Invalid IMAGE_DOS_SIGNATURE!\r\n");
         return PE_ERROR_VALUE;
     }
 
@@ -52,7 +52,7 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
     PIMAGE_NT_HEADERS pnth = (PIMAGE_NT_HEADERS)(FileData + pdh->e_lfanew);
     if(pnth->Signature != IMAGE_NT_SIGNATURE)
     {
-        Log("[TITANHIDE] Invalid IMAGE_NT_SIGNATURE!\r\n");
+        Log("Invalid IMAGE_NT_SIGNATURE!\r\n");
         return PE_ERROR_VALUE;
     }
 
@@ -67,7 +67,7 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
     ULONG ExportDirOffset = RvaToOffset(pnth, ExportDirRva, FileSize);
     if(ExportDirOffset == PE_ERROR_VALUE)
     {
-        Log("[TITANHIDE] Invalid Export Directory!\r\n");
+        Log("Invalid Export Directory!\r\n");
         return PE_ERROR_VALUE;
     }
 
@@ -81,7 +81,7 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
             AddressOfNameOrdinalsOffset == PE_ERROR_VALUE ||
             AddressOfNamesOffset == PE_ERROR_VALUE)
     {
-        Log("[TITANHIDE] Invalid Export Directory Contents!\r\n");
+        Log("Invalid Export Directory Contents!\r\n");
         return PE_ERROR_VALUE;
     }
     ULONG* AddressOfFunctions = (ULONG*)(FileData + AddressOfFunctionsOffset);
@@ -108,7 +108,7 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
 
     if(ExportOffset == PE_ERROR_VALUE)
     {
-        Log("[TITANHIDE] Export %s not found in export table!\r\n", ExportName);
+        Log("Export %s not found in export table!\r\n", ExportName);
     }
 
     return ExportOffset;
@@ -116,6 +116,8 @@ ULONG PE::GetExportOffset(const unsigned char* FileData, ULONG FileSize, const c
 
 PVOID PE::GetPageBase(PVOID lpHeader, ULONG* Size, PVOID ptr)
 {
+    if(lpHeader == nullptr || ptr == nullptr)
+        return 0;
     if((unsigned char*)ptr < (unsigned char*)lpHeader)
         return 0;
     ULONG dwRva = (ULONG)((unsigned char*)ptr - (unsigned char*)lpHeader);
@@ -130,6 +132,6 @@ PVOID PE::GetPageBase(PVOID lpHeader, ULONG* Size, PVOID ptr)
     if(section == -1)
         return 0;
     if(Size)
-        *Size = psh[section].SizeOfRawData;
+        *Size = psh[section].Misc.VirtualSize;
     return (PVOID)((unsigned char*)lpHeader + psh[section].VirtualAddress);
 }

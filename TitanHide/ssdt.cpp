@@ -37,6 +37,8 @@ static SSDTStruct* SSDTfind()
 
         // Find .text section
         PIMAGE_NT_HEADERS ntHeaders = RtlImageNtHeader((PVOID)kernelBase);
+        if(ntHeaders == nullptr)
+            return nullptr;
         PIMAGE_SECTION_HEADER textSection = nullptr;
         PIMAGE_SECTION_HEADER section = IMAGE_FIRST_SECTION(ntHeaders);
         for(ULONG i = 0; i < ntHeaders->FileHeader.NumberOfSections; ++i)
@@ -59,7 +61,11 @@ static SSDTStruct* SSDTfind()
         const ULONG signatureSize = sizeof(KiSystemServiceStartPattern);
         bool found = false;
         ULONG KiSSSOffset;
-        for(KiSSSOffset = 0; KiSSSOffset < textSection->Misc.VirtualSize - signatureSize; KiSSSOffset++)
+        if(textSection->Misc.VirtualSize < signatureSize)
+            return nullptr;
+        for(KiSSSOffset = 0;
+                KiSSSOffset <= textSection->Misc.VirtualSize - signatureSize;
+                KiSSSOffset++)
         {
             if(RtlCompareMemory(((unsigned char*)kernelBase + textSection->VirtualAddress + KiSSSOffset), KiSystemServiceStartPattern, signatureSize) == signatureSize)
             {
@@ -94,13 +100,13 @@ PVOID SSDT::GetFunctionAddress(const char* apiname)
     SSDTStruct* SSDT = SSDTfind();
     if(!SSDT)
     {
-        Log("[TITANHIDE] SSDT not found...\r\n");
+        Log("SSDT not found...\r\n");
         return 0;
     }
     ULONG_PTR SSDTbase = (ULONG_PTR)SSDT->pServiceTable;
     if(!SSDTbase)
     {
-        Log("[TITANHIDE] ServiceTable not found...\r\n");
+        Log("ServiceTable not found...\r\n");
         return 0;
     }
     ULONG readOffset = NTDLL::GetExportSsdtIndex(apiname);
@@ -108,7 +114,7 @@ PVOID SSDT::GetFunctionAddress(const char* apiname)
         return 0;
     if(readOffset >= SSDT->NumberOfServices)
     {
-        Log("[TITANHIDE] Invalid read offset...\r\n");
+        Log("Invalid read offset...\r\n");
         return 0;
     }
 #ifdef _WIN64
@@ -141,13 +147,13 @@ HOOK SSDT::Hook(const char* apiname, void* newfunc)
     SSDTStruct* SSDT = SSDTfind();
     if(!SSDT)
     {
-        Log("[TITANHIDE] SSDT not found...\r\n");
+        Log("SSDT not found...\r\n");
         return 0;
     }
     ULONG_PTR SSDTbase = (ULONG_PTR)SSDT->pServiceTable;
     if(!SSDTbase)
     {
-        Log("[TITANHIDE] ServiceTable not found...\r\n");
+        Log("ServiceTable not found...\r\n");
         return 0;
     }
     int FunctionIndex = NTDLL::GetExportSsdtIndex(apiname);
@@ -155,7 +161,7 @@ HOOK SSDT::Hook(const char* apiname, void* newfunc)
         return 0;
     if((ULONGLONG)FunctionIndex >= SSDT->NumberOfServices)
     {
-        Log("[TITANHIDE] Invalid API offset...\r\n");
+        Log("Invalid API offset...\r\n");
         return 0;
     }
 
@@ -179,31 +185,31 @@ HOOK SSDT::Hook(const char* apiname, void* newfunc)
     {
         ULONG_PTR Lowest = SSDTbase;
         ULONG_PTR Highest = Lowest + 0x0FFFFFFF;
-        Log("[TITANHIDE] Range: 0x%p-0x%p\r\n", Lowest, Highest);
+        Log("Range: 0x%p-0x%p\r\n", Lowest, Highest);
         CodeSize = 0;
         CodeStart = PE::GetPageBase(Undocumented::GetKernelBase(), &CodeSize, (PVOID)((oldValue >> 4) + SSDTbase));
         if(!CodeStart || !CodeSize)
         {
-            Log("[TITANHIDE] PeGetPageBase failed...\r\n");
+            Log("PeGetPageBase failed...\r\n");
             return 0;
         }
-        Log("[TITANHIDE] CodeStart: 0x%p, CodeSize: 0x%X\r\n", CodeStart, CodeSize);
+        Log("CodeStart: 0x%p, CodeSize: 0x%X\r\n", CodeStart, CodeSize);
         if((ULONG_PTR)CodeStart < Lowest)  //start of the page is out of range (impossible, but whatever)
         {
             CodeSize -= (ULONG)(Lowest - (ULONG_PTR)CodeStart);
             CodeStart = (PVOID)Lowest;
-            Log("[TITANHIDE] CodeStart: 0x%p, CodeSize: 0x%X\r\n", CodeStart, CodeSize);
+            Log("CodeStart: 0x%p, CodeSize: 0x%X\r\n", CodeStart, CodeSize);
         }
-        Log("[TITANHIDE] Range: 0x%p-0x%p\r\n", CodeStart, (ULONG_PTR)CodeStart + CodeSize);
+        Log("Range: 0x%p-0x%p\r\n", CodeStart, (ULONG_PTR)CodeStart + CodeSize);
     }
 
     PVOID CaveAddress = FindCaveAddress(CodeStart, CodeSize, sizeof(HOOKOPCODES));
     if(!CaveAddress)
     {
-        Log("[TITANHIDE] FindCaveAddress failed...\r\n");
+        Log("FindCaveAddress failed...\r\n");
         return 0;
     }
-    Log("[TITANHIDE] CaveAddress: 0x%p\r\n", CaveAddress);
+    Log("CaveAddress: 0x%p\r\n", CaveAddress);
 
     hHook = Hooklib::Hook(CaveAddress, (void*)newfunc);
     if(!hHook)
@@ -237,7 +243,7 @@ HOOK SSDT::Hook(const char* apiname, void* newfunc)
 
     RtlSuperCopyMemory(&SSDT->pServiceTable[FunctionIndex], &newValue, sizeof(newValue));
 
-    Log("[TITANHIDE] SSDThook(%s:0x%p, 0x%p)\r\n", apiname, hHook->SSDTold, hHook->SSDTnew);
+    Log("SSDThook(%s:0x%p, 0x%p)\r\n", apiname, hHook->SSDTold, hHook->SSDTnew);
 
     return hHook;
 }
@@ -249,13 +255,13 @@ void SSDT::Hook(HOOK hHook)
     SSDTStruct* SSDT = SSDTfind();
     if(!SSDT)
     {
-        Log("[TITANHIDE] SSDT not found...\r\n");
+        Log("SSDT not found...\r\n");
         return;
     }
     LONG* SSDT_Table = SSDT->pServiceTable;
     if(!SSDT_Table)
     {
-        Log("[TITANHIDE] ServiceTable not found...\r\n");
+        Log("ServiceTable not found...\r\n");
         return;
     }
     RtlSuperCopyMemory(&SSDT_Table[hHook->SSDTindex], &hHook->SSDTnew, sizeof(hHook->SSDTnew));
@@ -268,13 +274,13 @@ void SSDT::Unhook(HOOK hHook, bool free)
     SSDTStruct* SSDT = SSDTfind();
     if(!SSDT)
     {
-        Log("[TITANHIDE] SSDT not found...\r\n");
+        Log("SSDT not found...\r\n");
         return;
     }
     LONG* SSDT_Table = SSDT->pServiceTable;
     if(!SSDT_Table)
     {
-        Log("[TITANHIDE] ServiceTable not found...\r\n");
+        Log("ServiceTable not found...\r\n");
         return;
     }
     RtlSuperCopyMemory(&SSDT_Table[hHook->SSDTindex], &hHook->SSDTold, sizeof(hHook->SSDTold));

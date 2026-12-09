@@ -5,6 +5,8 @@ static HOOK hook_internal(ULONG_PTR addr, void* newfunc)
 {
     //allocate structure
     HOOK hook = (HOOK)RtlAllocateMemory(true, sizeof(HOOKSTRUCT));
+    if(hook == nullptr)
+        return nullptr;
     //set hooking address
     hook->addr = addr;
     //set hooking opcode
@@ -31,7 +33,7 @@ HOOK Hooklib::Hook(PVOID api, void* newfunc)
     ULONG_PTR addr = (ULONG_PTR)api;
     if(!addr)
         return 0;
-    Log("[TITANHIDE] hook(0x%p, 0x%p)\r\n", addr, newfunc);
+    Log("hook(0x%p, 0x%p)\r\n", addr, newfunc);
     return hook_internal(addr, newfunc);
 }
 
