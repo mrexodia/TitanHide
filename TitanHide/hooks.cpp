@@ -1015,12 +1015,31 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
             return CopyStatus;
         if(CopyResult == StrippedContextCopySucceeded)
         {
+            if(ARGUMENT_PRESENT(ReturnLength))
+            {
+                NTSTATUS ProbeStatus = STATUS_SUCCESS;
+                __try
+                {
+                    ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
+                }
+                __except(EXCEPTION_EXECUTE_HANDLER)
+                {
+                    ProbeStatus = GetExceptionCode();
+                }
+                if(!NT_SUCCESS(ProbeStatus))
+                {
+                    SIZE_T RegionSize = 0;
+                    ZwFreeVirtualMemory(NtCurrentProcess(), &UserAllocation, &RegionSize, MEM_RELEASE);
+                    return ProbeStatus;
+                }
+            }
+
             NTSTATUS Status = Undocumented::NtQueryInformationThread(
                                   ThreadHandle,
                                   ThreadInformationClass,
                                   CopiedContext,
                                   ThreadInformationLength,
-                                  ReturnLength);
+                                  nullptr);
             if(NT_SUCCESS(Status))
             {
                 VIRTUAL_DEBUG_REGISTERS VirtualDrs;
@@ -1037,7 +1056,11 @@ static NTSTATUS NTAPI HookNtQueryInformationThread(
                     OutWow64->Dr7 = (ULONG)VirtualDrs.Dr7;
 
                     ProbeForWrite(CopySource, CopyLength, 1);
+                    if(ARGUMENT_PRESENT(ReturnLength))
+                        ProbeForWrite(ReturnLength, sizeof(ULONG), 1);
                     RtlCopyMemory(CopySource, CopiedBase, CopyLength);
+                    if(ARGUMENT_PRESENT(ReturnLength))
+                        *ReturnLength = sizeof(WOW64_CONTEXT);
                 }
                 __except(EXCEPTION_EXECUTE_HANDLER)
                 {
