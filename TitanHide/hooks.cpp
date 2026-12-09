@@ -1591,7 +1591,7 @@ static NTSTATUS QueryAndFilterDebugObjectHandlesKernel(
     const SIZE_T HeaderSize = FIELD_OFFSET(InfoType, Handles);
     constexpr ULONG MaximumBufferSize = 64 * 1024 * 1024;
     if(SystemInformation == nullptr ||
-            SystemInformationLength < HeaderSize ||
+            SystemInformationLength < sizeof(InfoType) ||
             SystemInformationLength > MaximumBufferSize)
     {
         return STATUS_SUCCESS;
@@ -1607,6 +1607,21 @@ static NTSTATUS QueryAndFilterDebugObjectHandlesKernel(
     {
         *OutHandled = true;
         return GetExceptionCode();
+    }
+
+    // Preserve native caller authorization checks (such as ExIsRestrictedCaller
+    // for low-integrity/AppContainer callers) before calling ZwQuerySystemInformation
+    // with KernelMode previous mode. Passing sizeof(InfoType) triggers the
+    // authorization check while avoiding a full unsanitized handle dump.
+    const NTSTATUS AuthStatus = Undocumented::NtQuerySystemInformation(
+                                    SystemInformationClass,
+                                    SystemInformation,
+                                    (ULONG)sizeof(InfoType),
+                                    nullptr);
+    if(!NT_SUCCESS(AuthStatus) && AuthStatus != STATUS_INFO_LENGTH_MISMATCH)
+    {
+        *OutHandled = true;
+        return AuthStatus;
     }
 
     PVOID KernelBuffer = ExAllocatePoolWithTag(

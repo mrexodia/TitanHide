@@ -1202,6 +1202,75 @@ bool CheckSystemHandleDebugObjectContract()
         }
     }
 
+    // Verify low-integrity caller restrictions on SystemHandleInformation (16)
+    // and SystemExtendedHandleInformation (64) are preserved (never bypassed
+    // by a kernel-mode ZwQuerySystemInformation fast-path).
+    HANDLE ProcessToken = nullptr;
+    if(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &ProcessToken))
+    {
+        HANDLE LowToken = nullptr;
+        if(DuplicateTokenEx(ProcessToken,
+                            TOKEN_ALL_ACCESS,
+                            nullptr,
+                            SecurityImpersonation,
+                            TokenImpersonation,
+                            &LowToken))
+        {
+            SID_IDENTIFIER_AUTHORITY MandatoryAuthority = { 0, 0, 0, 0, 0, 16 };
+            PSID LowSid = nullptr;
+            if(AllocateAndInitializeSid(&MandatoryAuthority,
+                                        1,
+                                        SECURITY_MANDATORY_LOW_RID,
+                                        0, 0, 0, 0, 0, 0, 0,
+                                        &LowSid))
+            {
+                TOKEN_MANDATORY_LABEL Label = {};
+                Label.Label.Attributes = SE_GROUP_INTEGRITY;
+                Label.Label.Sid = LowSid;
+                if(SetTokenInformation(LowToken,
+                                       TokenIntegrityLevel,
+                                       &Label,
+                                       sizeof(Label) + GetLengthSid(LowSid)) &&
+                        ImpersonateLoggedOnUser(LowToken))
+                {
+                    const NTSTATUS StatusAccessDenied = (NTSTATUS)0xC0000022L;
+                    const ULONG ProbeBufSize = 256 * 1024;
+                    PVOID ProbeBuf = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ProbeBufSize);
+                    if(ProbeBuf != nullptr)
+                    {
+                        ULONG RetLen = 0;
+                        const NTSTATUS Small16 = NtQSI(16, ProbeBuf, sizeof(TEST_SYSTEM_HANDLE_INFO), nullptr);
+                        if(Small16 == StatusAccessDenied)
+                        {
+                            const NTSTATUS Full16 = NtQSI(16, ProbeBuf, ProbeBufSize, &RetLen);
+                            if(Full16 != StatusAccessDenied)
+                            {
+                                printf("Low-IL SystemHandleInformation restriction bypassed: %08X\n", Full16);
+                                Detected = true;
+                            }
+                        }
+
+                        const NTSTATUS Small64 = NtQSI(64, ProbeBuf, sizeof(TEST_SYSTEM_HANDLE_INFO_EX), nullptr);
+                        if(Small64 == StatusAccessDenied)
+                        {
+                            const NTSTATUS Full64 = NtQSI(64, ProbeBuf, ProbeBufSize, &RetLen);
+                            if(Full64 != StatusAccessDenied)
+                            {
+                                printf("Low-IL SystemExtendedHandleInformation restriction bypassed: %08X\n", Full64);
+                                Detected = true;
+                            }
+                        }
+                        HeapFree(GetProcessHeap(), 0, ProbeBuf);
+                    }
+                    RevertToSelf();
+                }
+                FreeSid(LowSid);
+            }
+            CloseHandle(LowToken);
+        }
+        CloseHandle(ProcessToken);
+    }
+
     return Detected;
 }
 
